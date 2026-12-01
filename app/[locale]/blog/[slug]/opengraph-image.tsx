@@ -1,7 +1,7 @@
 import { notFound } from "next/navigation";
 import { ImageResponse } from "next/og";
 import { OG_IMAGE } from "@/config/site";
-import { getPostBySlug } from "@/content";
+import { getPostBySlug, isPostLocale } from "@/content";
 import { BlogOgCard } from "@/lib/og/blog-card";
 import { ogFonts } from "@/lib/og/fonts";
 import { formatDate } from "@/lib/utils";
@@ -12,10 +12,10 @@ export const contentType = "image/png";
 export async function generateImageMetadata({
   params,
 }: {
-  params: Promise<{ slug: string }>;
+  params: Promise<{ locale: string; slug: string }>;
 }) {
-  const { slug } = await params;
-  const post = getPostBySlug(slug);
+  const { locale, slug } = await params;
+  const post = isPostLocale(locale) ? getPostBySlug(slug, locale) : null;
 
   return [
     {
@@ -30,10 +30,15 @@ export async function generateImageMetadata({
 export default async function Image({
   params,
 }: {
-  params: Promise<{ slug: string }>;
+  params: Promise<{ locale: string; slug: string }>;
 }) {
-  const { slug } = await params;
-  const post = getPostBySlug(slug);
+  const { locale, slug } = await params;
+
+  if (!isPostLocale(locale)) {
+    notFound();
+  }
+
+  const post = getPostBySlug(slug, locale);
 
   if (!post) {
     notFound();

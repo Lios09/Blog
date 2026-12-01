@@ -1,19 +1,43 @@
 import type { MetadataRoute } from "next";
 import { cacheLife } from "next/cache";
 import { SITE_INFO } from "@/config/site";
-import { getAllPosts } from "@/content";
+import { getAllPosts, getBlogPath, type Post } from "@/content";
+
+function postEntry(
+  post: Post,
+  enSlugs: Set<string>,
+  zhSlugs: Set<string>,
+): MetadataRoute.Sitemap[number] {
+  const languages: Record<string, string> = {};
+
+  if (enSlugs.has(post.slug)) {
+    languages.en = `${SITE_INFO.url}${getBlogPath("en", post.slug)}`;
+  }
+
+  if (zhSlugs.has(post.slug)) {
+    languages["zh-CN"] = `${SITE_INFO.url}${getBlogPath("zh", post.slug)}`;
+  }
+
+  return {
+    url: `${SITE_INFO.url}${post.url}`,
+    lastModified: new Date(post.publishedAt),
+    alternates: { languages },
+  };
+}
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   "use cache";
   cacheLife("hours");
 
-  const posts = getAllPosts();
-  const postEntries = posts.map((post) => {
-    return {
-      url: `${SITE_INFO.url}/blog/${post.slug}`,
-      lastModified: new Date(post.publishedAt),
-    };
-  });
+  const enPosts = getAllPosts("en");
+  const zhPosts = getAllPosts("zh");
+  const enSlugs = new Set(enPosts.map((post) => post.slug));
+  const zhSlugs = new Set(zhPosts.map((post) => post.slug));
+
+  const blogLanguages = {
+    en: `${SITE_INFO.url}/blog`,
+    "zh-CN": `${SITE_INFO.url}/zh/blog`,
+  };
 
   return [
     {
@@ -27,7 +51,16 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
       lastModified: new Date(),
       changeFrequency: "weekly",
       priority: 0.8,
+      alternates: { languages: blogLanguages },
     },
-    ...postEntries,
+    {
+      url: `${SITE_INFO.url}/zh/blog`,
+      lastModified: new Date(),
+      changeFrequency: "weekly",
+      priority: 0.8,
+      alternates: { languages: blogLanguages },
+    },
+    ...enPosts.map((post) => postEntry(post, enSlugs, zhSlugs)),
+    ...zhPosts.map((post) => postEntry(post, enSlugs, zhSlugs)),
   ];
 }

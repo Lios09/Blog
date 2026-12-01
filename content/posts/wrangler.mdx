@@ -1,6 +1,6 @@
 ---
 title: "Wrangler"
-description: "如何搭建一个真实一点的 API：我的 Worker 是什么、要连接哪些 Cloudflare 资源、不同环境怎么隔离、怎么部署"
+description: "How to set up a realistic API with Wrangler: defining your Worker, connecting Cloudflare resources, isolating environments, and deploying"
 date: "2026-09-16"
 author: "Your Name"
 tags:
@@ -14,19 +14,20 @@ cover: "/images/posts/nextjs-mdx/cover.jpg"
 ---
 
 # Wrangler
----
-
-`wrangler.jsonc` 是理解 Wrangler 的关键之一。
-
-我建议不要把它理解成“Wrangler 的配置文件”这么简单，而是把它看成：
-
-**“告诉 Wrangler：我的 Worker 是什么、要连接哪些 Cloudflare 资源、不同环境怎么隔离、怎么部署。”**
 
 ---
 
-# **1. 先看一个完整例子**
+`wrangler.jsonc` is one of the keys to understanding Wrangler.
 
-假设我们做一个真实一点的 API：
+Instead of thinking of it simply as "Wrangler's config file", I recommend thinking of it as:
+
+**"Telling Wrangler: what my Worker is, which Cloudflare resources it connects to, how different environments are isolated, and how it gets deployed."**
+
+---
+
+# **1. Start with a Complete Example**
+
+Suppose we're building a realistic API:
 
 ```text title="my-api/wrangler.jsonc"
 my-api/
@@ -40,7 +41,7 @@ my-api/
 └── tsconfig.json
 ```
 
-一个比较典型的 `wrangler.jsonc`：
+A typical `wrangler.jsonc` looks like this:
 
 ```json
 {
@@ -71,9 +72,9 @@ my-api/
 }
 ```
 
-先别急着记字段。
+Don't rush to memorize the fields yet.
 
-我们逐个拆。
+Let's break them down one by one.
 
 ---
 
@@ -85,23 +86,23 @@ my-api/
 }
 ```
 
-这是 Worker 的名字。
+This is the name of the Worker.
 
-最终 Cloudflare 上会有一个 Worker：
+In the end, Cloudflare will have a Worker named:
 
 ```
 my-api
 ```
 
-例如部署：
+For example, when you deploy:
 
 ```bash
 npx wrangler deploy
 ```
 
-Wrangler 就知道：
+Wrangler knows:
 
-我要把这个项目部署成 `my-api` 这个 Worker。
+I should deploy this project as the Worker `my-api`.
 
 ---
 
@@ -113,17 +114,17 @@ Wrangler 就知道：
 }
 ```
 
-告诉 Wrangler：
+This tells Wrangler:
 
-Worker 的入口文件在哪里？
+Where is the Worker's entry file?
 
-例如：
+For example:
 
 ```
 src/index.ts
 ```
 
-里面：
+Inside it:
 
 ```tsx
 export default {
@@ -133,7 +134,7 @@ export default {
 };
 ```
 
-所以：
+So the flow is:
 
 ```
 wrangler.jsonc
@@ -150,7 +151,7 @@ Worker
 
 # **4. `compatibility_date`**
 
-这是一个**非常重要但经常被忽略的字段**。
+This is a **very important yet often overlooked field**.
 
 ```json
 {
@@ -158,37 +159,37 @@ Worker
 }
 ```
 
-它不是：
+It does not mean:
 
-“Worker 只在 2026-09-15 工作。”
+"The Worker only works on 2026-09-15."
 
-而更像：
+Instead, it's closer to:
 
-**“告诉 Cloudflare，我希望 Worker Runtime 按这个日期对应的兼容行为运行。”**
+**"Tell Cloudflare to run the Worker Runtime using the compatibility behavior as of this date."**
 
-Cloudflare Workers 的 Runtime 会持续变化。
+The Cloudflare Workers Runtime evolves continuously.
 
-例如未来 Cloudflare 改变某个 API 行为：
+For example, if Cloudflare changes the behavior of an API in the future:
 
 ```
-旧行为 ────────────────> 新行为
+Old behavior ────────────────> New behavior
 ```
 
-如果你的 Worker 没有明确 compatibility date，就可能受到 Runtime 行为变化的影响。
+Without an explicit compatibility date, your Worker could be affected by runtime behavior changes.
 
-指定：
+Specifying:
 
 ```json
 "compatibility_date": "2026-09-15"
 ```
 
-相当于给项目建立一个兼容性基线。
+effectively establishes a compatibility baseline for your project.
 
 ---
 
 # **5. `vars`**
 
-例如：
+For example:
 
 ```json
 {
@@ -199,7 +200,7 @@ Cloudflare Workers 的 Runtime 会持续变化。
 }
 ```
 
-代码里：
+In your code:
 
 ```tsx
 interface Env {
@@ -218,7 +219,7 @@ export default {
 };
 ```
 
-也就是：
+In other words:
 
 ```
 wrangler.jsonc
@@ -234,11 +235,11 @@ wrangler.jsonc
 
 ---
 
-# **6. 但是 Secret 不应该放 `vars`**
+# **6. Secrets Do Not Belong in `vars`**
 
-这是非常重要的。
+This is critical.
 
-不要这样：
+Don't do this:
 
 ```json
 {
@@ -248,9 +249,9 @@ wrangler.jsonc
 }
 ```
 
-因为 `vars` 是普通配置。
+Because `vars` is for regular configuration.
 
-对于：
+For things like:
 
 ```
 API Key
@@ -260,39 +261,39 @@ Stripe secret
 OAuth secret
 ```
 
-应该使用 Secret：
+you should use Secrets instead:
 
 ```bash
 npx wrangler secret put STRIPE_SECRET_KEY
 ```
 
-然后代码：
+Then in your code:
 
 ```tsx
-env.STRIPE_SECRET_KEY
+env.STRIPE_SECRET_KEY;
 ```
 
-所以可以记成：
+So you can remember it as:
 
 ```
-普通配置
-     ↓
-vars
+Regular config
+      ↓
+     vars
 
-敏感信息
-     ↓
+Sensitive data
+      ↓
 wrangler secret
 ```
 
 ---
 
-# **7. 最重要的：Bindings**
+# **7. The Most Important Concept: Bindings**
 
-如果你只记住 Wrangler 一个概念，我建议就是：
+If you remember only one concept in Wrangler, I recommend:
 
 **Binding**
 
-例如 D1：
+Take D1, for example:
 
 ```json
 {
@@ -306,13 +307,13 @@ wrangler secret
 }
 ```
 
-这里：
+Here:
 
 ```json
 "binding": "DB"
 ```
 
-意味着：
+means:
 
 ```
 Cloudflare D1
@@ -324,19 +325,19 @@ Cloudflare D1
    env.DB
 ```
 
-Worker：
+Inside your Worker:
 
 ```tsx
-env.DB
+env.DB;
 ```
 
-就可以访问 D1。
+gives you access to D1.
 
 ---
 
-# **8. D1 的配置**
+# **8. Configuring D1**
 
-完整一点：
+A more complete example:
 
 ```json
 "d1_databases": [
@@ -349,7 +350,7 @@ env.DB
 ]
 ```
 
-分别是什么？
+What does each field do?
 
 ### **`binding`**
 
@@ -357,10 +358,10 @@ env.DB
 "binding": "DB"
 ```
 
-代码里的：
+In your code:
 
 ```tsx
-env.DB
+env.DB;
 ```
 
 ---
@@ -371,7 +372,7 @@ env.DB
 "database_name": "my-api-db"
 ```
 
-Cloudflare D1 的名字。
+The name of the Cloudflare D1 database.
 
 ---
 
@@ -381,15 +382,15 @@ Cloudflare D1 的名字。
 "database_id": "xxxxxxxx"
 ```
 
-Cloudflare 创建 D1 时给你的唯一 ID。
+The unique ID Cloudflare assigns when you create the D1 database.
 
-例如：
+For example, running:
 
 ```bash
 npx wrangler d1 create my-api-db
 ```
 
-会返回它。
+will return it.
 
 ---
 
@@ -399,7 +400,7 @@ npx wrangler d1 create my-api-db
 "migrations_dir": "migrations"
 ```
 
-告诉 Wrangler：
+Tells Wrangler:
 
 ```
 migrations/
@@ -408,19 +409,19 @@ migrations/
 └── 0003_add_index.sql
 ```
 
-Migration 在哪里。
+where your migrations live.
 
 ---
 
-# **9. R2 也是 Binding**
+# **9. R2 Is Also a Binding**
 
-假设你有一个 R2 Bucket：
+Suppose you have an R2 Bucket:
 
 ```
 my-api-files
 ```
 
-配置：
+Config:
 
 ```json
 "r2_buckets": [
@@ -431,22 +432,19 @@ my-api-files
 ]
 ```
 
-代码：
+Code:
 
 ```tsx
-await env.BUCKET.put(
-  "hello.txt",
-  "Hello World"
-);
+await env.BUCKET.put("hello.txt", "Hello World");
 ```
 
-读取：
+Reading:
 
 ```tsx
 const object = await env.BUCKET.get("hello.txt");
 ```
 
-所以：
+So:
 
 ```
 R2 Bucket
@@ -462,7 +460,7 @@ env.BUCKET
 
 # **10. KV**
 
-KV 类似：
+KV works the same way:
 
 ```json
 "kv_namespaces": [
@@ -473,22 +471,19 @@ KV 类似：
 ]
 ```
 
-代码：
+Code:
 
 ```tsx
-await env.CACHE.put(
-  "user:123",
-  "Alice"
-);
+await env.CACHE.put("user:123", "Alice");
 ```
 
-读取：
+Reading:
 
 ```tsx
 const value = await env.CACHE.get("user:123");
 ```
 
-又是同一个思想：
+It's the exact same idea again:
 
 ```
 Cloudflare Resource
@@ -504,9 +499,9 @@ Cloudflare Resource
 
 # **11. Durable Objects**
 
-Durable Objects 稍微特殊一点。
+Durable Objects are slightly different.
 
-例如：
+For example:
 
 ```json
 {
@@ -521,15 +516,15 @@ Durable Objects 稍微特殊一点。
 }
 ```
 
-然后代码里：
+Then in your code:
 
 ```tsx
-env.CHAT
+env.CHAT;
 ```
 
-拿到 Durable Object namespace。
+retrieves the Durable Object namespace.
 
-这里会涉及：
+This involves two pieces:
 
 ```
 Durable Object
@@ -539,51 +534,51 @@ Durable Object
       └── class
 ```
 
-如果开始使用 DO，还需要考虑 migration，因为 Durable Objects 的 class 需要版本迁移。
+Once you start using Durable Objects, you also need to account for migrations, because Durable Object classes require versioned migrations.
 
 ---
 
-# **12. `wrangler.jsonc` 真正厉害的地方：Environment**
+# **12. Where `wrangler.jsonc` Really Shines: Environments**
 
-这才是生产项目里非常重要的一部分。
+This is a crucial part of any production project.
 
-假设：
+Suppose you have:
 
 ```
-开发环境
+Development environment
 development
 
-测试环境
+Staging environment
 staging
 
-生产环境
+Production environment
 production
 ```
 
-你绝对不希望：
+You definitely do not want:
 
 ```
-本地开发
-   │
-   ▼
+Local dev
+    │
+    ▼
 Production D1
 ```
 
-然后一个：
+and then accidentally run:
 
 ```sql
 DROP TABLE users;
 ```
 
-把生产搞炸。
+and blow up production.
 
-所以我们需要环境隔离。
+That's why we need environment isolation.
 
 ---
 
-# **13. Environment 的基本思想**
+# **13. The Basic Idea Behind Environments**
 
-可以这样：
+You can configure it like this:
 
 ```json
 {
@@ -602,25 +597,25 @@ DROP TABLE users;
 }
 ```
 
-于是：
+Then:
 
 ```bash
 npx wrangler deploy --env staging
 ```
 
-部署：
+deploys:
 
 ```
 my-api-staging
 ```
 
-而：
+While:
 
 ```bash
 npx wrangler deploy --env production
 ```
 
-部署：
+deploys:
 
 ```
 my-api-production
@@ -628,9 +623,9 @@ my-api-production
 
 ---
 
-# **14. 更实际的设计**
+# **14. A More Practical Setup**
 
-真正项目通常是：
+A real-world project typically looks like this:
 
 ```
                     Git
@@ -646,7 +641,7 @@ my-api-production
       D1 staging            D1 production
 ```
 
-比如：
+For example:
 
 ```json
 {
@@ -692,17 +687,17 @@ my-api-production
 }
 ```
 
-注意一个非常漂亮的地方：
+Notice something really nice here:
 
-**代码完全不用改变。**
+**Your code doesn't need to change at all.**
 
-代码永远：
+Your code always uses:
 
 ```tsx
-env.DB
+env.DB;
 ```
 
-但是：
+Yet:
 
 ```
 staging
@@ -714,7 +709,7 @@ env.DB
 staging D1
 ```
 
-生产：
+And in production:
 
 ```
 production
@@ -726,47 +721,47 @@ env.DB
 production D1
 ```
 
-这就是 Binding 的价值。
+That is the value of Bindings.
 
 ---
 
-# **15. `wrangler dev` 又怎么知道环境？**
+# **15. How Does `wrangler dev` Know Which Environment to Use?**
 
-例如：
+For example:
 
 ```bash
 npx wrangler dev
 ```
 
-默认开发。
+runs the default development environment.
 
-如果：
+If you run:
 
 ```bash
 npx wrangler dev --env staging
 ```
 
-就是 staging 环境。
+it runs with the staging environment.
 
-部署同理：
+Deployment works the same way:
 
 ```bash
 npx wrangler deploy --env staging
 ```
 
-和：
+and:
 
 ```bash
 npx wrangler deploy --env production
 ```
 
-对应不同环境。
+each target their respective environment.
 
 ---
 
-# **16. 我比较推荐的项目结构**
+# **16. My Recommended Project Structure**
 
-如果你以后认真做 Cloudflare 项目，我比较推荐：
+If you're going to build serious Cloudflare projects, I recommend a structure like this:
 
 ```
 my-api/
@@ -790,7 +785,7 @@ my-api/
 └── README.md
 ```
 
-而不是：
+Rather than:
 
 ```
 dev-wrangler.json
@@ -798,13 +793,13 @@ prod-wrangler.json
 staging-wrangler.json
 ```
 
-我通常更推荐**一个 `wrangler.jsonc` + 多个 environment**。
+I generally recommend **a single `wrangler.jsonc` + multiple environments**.
 
 ---
 
-# **17. 一个比较完整的生产级例子**
+# **17. A More Complete Production-Grade Example**
 
-可以把它理解成这样：
+You can picture a production setup like this:
 
 ```json
 {
@@ -869,7 +864,7 @@ staging-wrangler.json
 }
 ```
 
-这样整个系统就很清楚：
+With this layout, the whole system becomes crystal clear:
 
 ```
                   wrangler.jsonc
@@ -889,11 +884,11 @@ staging-wrangler.json
 
 ---
 
-# **18. 有一个坑：环境不是“完全复制”**
+# **18. One Gotcha: Environments Are Not a "Full Copy"**
 
-这是很多刚接触 Wrangler 的人容易踩的坑。
+This is a common pitfall for people new to Wrangler.
 
-你写：
+When you write:
 
 ```json
 "env": {
@@ -903,17 +898,17 @@ staging-wrangler.json
 }
 ```
 
-**不要简单理解成：**
+**Don't assume:**
 
-production 自动继承根配置里的所有东西。
+that `production` automatically inherits everything from the top-level config.
 
-Wrangler 的 environment 配置存在一些继承/非继承规则，尤其是 bindings、routes、triggers 等配置，实际设计时不能想当然地认为所有字段都会自动继承。
+Wrangler's environment configuration has specific inheritance and non-inheritance rules—especially for bindings, routes, triggers, and similar settings. When designing your config, you shouldn't take it for granted that every field will be inherited automatically.
 
-所以我的建议是：
+So my advice is:
 
-**生产项目里，关键资源 binding 在 environment 下明确写出来。**
+**In production projects, declare all critical resource bindings explicitly under each environment.**
 
-例如：
+For example:
 
 ```json
 "production": {
@@ -927,13 +922,13 @@ Wrangler 的 environment 配置存在一些继承/非继承规则，尤其是 bi
 }
 ```
 
-这样看到配置就知道生产到底连接哪个数据库。
+That way, anyone reading the config knows immediately which database production connects to.
 
 ---
 
-# **19. 最后建立一个“脑模型”**
+# **19. Build a Mental Model**
 
-以后看到：
+From now on, whenever you see:
 
 ```json
 {
@@ -948,21 +943,21 @@ Wrangler 的 environment 配置存在一些继承/非继承规则，尤其是 bi
 }
 ```
 
-不要把它看成一堆 JSON。
+don't look at it as a pile of JSON.
 
-把它翻译成人话：
+Translate it into plain English:
 
 ```
                     Wrangler
                        │
-              “我要部署什么？”
+            "What am I deploying?"
                        │
         ┌──────────────┼──────────────┐
         │              │              │
        name           main       compatibility
         │              │
         ▼              ▼
-     Worker         入口代码
+     Worker        Entry code
                        │
                        ▼
                   ┌───────────┐
@@ -986,9 +981,9 @@ Wrangler 的 environment 配置存在一些继承/非继承规则，尤其是 bi
        staging        production
 ```
 
-**这就是 `wrangler.jsonc` 的核心。**
+**That is the core of `wrangler.jsonc`.**
 
-如果你接下来要做真实项目，我建议下一步重点搞懂 **`wrangler.jsonc` + `env` + D1 migration + Secret** 四者是怎么配合的。尤其是一个常见的生产工作流：
+If you're going to build a real project next, I recommend focusing on how **`wrangler.jsonc` + `env` + D1 migrations + Secrets** work together—especially in a typical production workflow:
 
 ```
 Git push
@@ -997,11 +992,11 @@ GitHub Actions
    ↓
 staging Worker + staging D1
    ↓
-测试
+Tests
    ↓
 production migration
    ↓
 production Worker
 ```
 
-这一步弄明白之后，你基本就从“会用 Wrangler”进入“会用 Wrangler 做生产项目”了。
+Once you understand that step, you've basically moved from "knowing how to use Wrangler" to "knowing how to run production projects with Wrangler".

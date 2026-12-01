@@ -1,6 +1,6 @@
 ---
-title: "异步 RL 为什么会崩：拆开训练与推理不一致，看懂 DLC 修正"
-description: "LLM 强化学习里，采样用 vLLM、算梯度用训练框架，两边的概率天然对不上；异步采样又让权重版本落后。论文 arXiv:2610.40945 把这份误差精确拆成“数值差异”和“策略滞后”两部分，说明为什么一个修正在量化场景好用、在异步场景却会崩，并给出 DLC：居中数值差异、裁剪滞后比值、ESS 低于 1/2 时重同步采样器。本文逐步推导，并给出一份 PyTorch 风格的 loss 实现草稿。"
+title: "Why Async RL Collapses: Decomposing Training-Inference Mismatch and Understanding DLC"
+description: 'In LLM reinforcement learning, sampling runs on vLLM while gradients are computed by the training framework, so the two sides naturally disagree on token probabilities—and asynchronous rollouts add stale weights on top. Paper arXiv:2610.40945 decomposes this error cleanly into "numerical discrepancy" and "policy lag," explaining why a fix that works under quantization collapses under staleness, and introduces DLC: center the numerical discrepancy, clip the lag ratio, and resync the sampler whenever ESS drops below 1/2. This post walks through the derivation step by step and includes a PyTorch-style draft of the loss.'
 date: "2026-11-02"
 author: "Lios09"
 tags:
@@ -14,253 +14,253 @@ published: true
 featured: false
 ---
 
-做过 GRPO / PPO 训练 LLM 的人，大多踩过这样的坑：
+If you have trained LLMs with GRPO or PPO, you have probably hit at least one of these failure modes:
 
-- 同步训练好好的，一开异步 rollout，跑几十步 reward 曲线突然塌掉；
-- 加了 truncated importance sampling，FP8 采样器稳了，换成"陈旧权重"采样器又不稳；
-- 监控看着 KL 很小，模型却已经偏了。
+- Synchronous training runs smoothly, then you turn on async rollouts and the reward curve craters after a few dozen steps;
+- You add truncated importance sampling, which stabilizes an FP8 sampler, only for it to blow up again when you switch to a "stale-weight" sampler;
+- Your monitoring dashboard shows tiny KL, yet the model has already drifted off the rails.
 
-10 月 29 日挂上 arXiv 的论文 **On the Origin and Evolution of Training-Inference Mismatch in LLM Reinforcement Learning**（[arXiv:2610.40945](https://arxiv.org/abs/2610.40945)，代码 [Skylanding/Training-Inference-Mismatch](https://github.com/Skylanding/Training-Inference-Mismatch)）给了一个很干净的解释：
+A paper posted to arXiv on October 29—**On the Origin and Evolution of Training-Inference Mismatch in LLM Reinforcement Learning** ([arXiv:2610.40945](https://arxiv.org/abs/2610.40945), code at [Skylanding/Training-Inference-Mismatch](https://github.com/Skylanding/Training-Inference-Mismatch))—offers a remarkably clean explanation:
 
-**"训练与推理不一致"其实是两种性质完全不同的误差，一种是常数，一种会自我放大。用同一种修正去对付两者，必然顾此失彼。**
+**"Training-inference mismatch" is actually two fundamentally different errors: one stays constant, and the other amplifies itself. Trying to fix both with a single correction inevitably fails on one of them.**
 
-下面一步步拆。
+Let's break it down step by step.
 
 ---
 
-## 1. 问题从哪来
+## 1. Where the Problem Comes From
 
-一个典型的 LLM RL 系统跑着两套东西：
+A typical LLM RL setup runs two separate systems side by side:
 
 ```text
-           同一份权重？
+           Same weights?
 Sampler (vLLM, q)  ──responses──▶  Trainer (FSDP/Megatron, p_θ)
       ▲                                    │
       └──────── weight sync ◀──────────────┘
 ```
 
-On-policy 的前提是"样本来自当前策略"，但实际上：
+On-policy training assumes that samples come from the current policy, but in practice:
 
-1. **引擎数值**：vLLM 的 kernel、精度（BF16/FP8、FP8 KV cache）和训练框架不同，**就算权重完全一样**，算出来的 token 概率 $q$ 也不等于 $p$。
-2. **权重版本**：异步系统（AReaL、PipelineRL 这类）里，采样器拿着上次同步的旧权重 $\theta_{old}$，训练器已经往前走了好几步。
+1. **Engine numerics**: vLLM uses different kernels and precisions (BF16/FP8, FP8 KV cache) from the training framework, so **even with identical weights**, its token probabilities $q$ do not match $p$.
+2. **Weight versions**: In asynchronous systems (such as AReaL or PipelineRL), the sampler is still running on old weights $\theta_{old}$ from the last sync while the trainer has already stepped ahead several times.
 
-论文把两者统称 training-inference mismatch。
+The paper refers to both together as training-inference mismatch.
 
-另外三类不一致（top-p 后报告的概率不是真正采样分布、retokenize 导致 token 序列变化、按 reward 过滤或 partial rollout 让 batch 组成依赖结果）属于**基础设施层**，可以靠工程手段直接消掉：
+Three other sources of mismatch—reporting probabilities after top-p instead of the true sampling distribution, retokenization altering token sequences, and reward filtering or partial rollouts making batch composition depend on outcomes—live at the **infrastructure layer** and can be eliminated directly through engineering:
 
-| 问题                     | 工程修复                          |
-| ------------------------ | --------------------------------- |
-| top-p / 处理过的 logprob | 采样器报告**真正抽样用的分布**    |
-| retokenization           | 直接把 **token ids** 传给 trainer |
-| 过滤、partial rollout    | batch 组成与结果无关              |
+| Issue                       | Engineering Fix                                                  |
+| --------------------------- | ---------------------------------------------------------------- |
+| top-p / processed logprobs  | Have the sampler report the **actual distribution sampled from** |
+| retokenization              | Pass **token IDs** directly to the trainer                       |
+| filtering, partial rollouts | Keep batch composition independent of outcomes                   |
 
-这些搞定之后，真正需要算法来处理的只剩两项：**数值差异**和**权重滞后**。
+Once those are cleaned up, only two things genuinely need algorithmic treatment: **numerical discrepancy** and **weight lag**.
 
 ---
 
-## 2. 先看一个容易忽略的项：drift
+## 2. First, an Easily Overlooked Term: Drift
 
-记采样 token 的 score 为 $s = \nabla_\theta \log p_\theta(v)$，某个前缀上的期望优势为 $a$。在采样分布 $q$ 下，策略梯度可以拆成：
+Let $s = \nabla_\theta \log p_\theta(v)$ denote the score of a sampled token, and let $a$ be the expected advantage at a given prefix. Under the sampling distribution $q$, the policy gradient decomposes as:
 
 $$
 \mathbb{E}_q[a\,s] = \mathbb{E}_q[a]\,\mathbb{E}_q[s] + \mathrm{Cov}_q(a, s)
 $$
 
-on-policy 时 $\mathbb{E}_p[s]=0$（概率和为 1 的梯度是 0），所以第一项为零。但 $q \neq p$ 时：
+When on-policy, $\mathbb{E}_p[s]=0$ (the gradient of probabilities summing to 1 is 0), so the first term vanishes. But when $q \neq p$:
 
 $$
 \mathbb{E}_q[s] = \mathbb{E}_q[s] - \mathbb{E}_p[s] = -\nabla_\theta \mathrm{KL}(q \,\|\, p_\theta)
 $$
 
-第一项 $\bar a\,\bar s$ 就是 **drift**：它和 advantage 的具体分布无关，只和均值有关，本质上是一次"把 trainer 往 sampler 蒸馏"的 KL 梯度步，步长是 $\bar a$。
+That first term $\bar a\,\bar s$ is **drift**: it does not depend on how advantages are distributed across tokens, only on their mean. In effect, it is a KL gradient step that distills the trainer toward the sampler, scaled by step size $\bar a$.
 
-你可能会想：GRPO 已经把每个 prompt 的 advantage 做了组内居中，均值不是 0 吗？
+You might think: doesn't GRPO already center advantages within each prompt group so the mean is zero?
 
-**prompt 级别是 0，前缀级别不是。** 走向正确答案的前缀期望优势为正，出错之后的前缀为负，而这些前缀恰恰是承载学习信号的地方。所以 drift 在真正重要的位置上不为零。
+**It is zero at the prompt level, not at the prefix level.** Prefixes heading toward a correct answer have positive expected advantage, while prefixes after a mistake have negative expected advantage—and those are precisely the prefixes carrying the learning signal. So drift is nonzero exactly where it matters most.
 
-两种经典修正都能在单个前缀上消掉 drift：
+Both classic fixes cancel drift at an individual prefix:
 
-- **Importance sampling**：乘 $\min(p/q, 2)$。不截断时能完全抵消 drift，但截断罕见 token 会把一部分 drift 带回来。
-- **Score centering**：用 $s_t - \bar s_t$ 代替 $s_t$，更新只剩协方差项。
+- **Importance sampling**: multiply by $\min(p/q, 2)$. Without truncation it cancels drift completely, but clipping rare tokens brings part of the drift back.
+- **Score centering**: replace $s_t$ with $s_t - \bar s_t$, leaving only the covariance term in the update.
 
-问题在于：**两者消掉 drift 之后剩下的东西不同**，而剩下的东西如何演化，取决于误差的来源。
+The catch is that **what remains after cancelling drift differs between the two methods**, and how that remainder evolves depends on where the mismatch came from.
 
 ---
 
-## 3. 核心：把误差精确拆成两半
+## 3. The Core Idea: Splitting the Error Cleanly in Two
 
-定义采样 token 的误差：
+Define the per-token log-probability error on a sampled token as:
 
 $$
 \delta_t = \log p_\theta(y_t\mid h_t) - \log q(y_t\mid h_t)
 $$
 
-关键技巧是：**让 trainer 在采样器的旧权重 $\theta_{old}$ 上，用自己的数值实现，再做一次 forward。** 这样每次只改变一个属性，误差可以精确拆开：
+The key trick is: **run one extra forward pass with the trainer—using the trainer's own numerical implementation—on the sampler's old weights $\theta_{old}$.** Because each step changes only one factor at a time, the error splits cleanly into two exact pieces:
 
 $$
 \delta_t =
-\underbrace{\log p_\theta(y_t\mid h_t) - \log p_{\theta_{old}}(y_t\mid h_t)}_{\ell_t\ \text{策略滞后}}
+\underbrace{\log p_\theta(y_t\mid h_t) - \log p_{\theta_{old}}(y_t\mid h_t)}_{\ell_t\ \text{policy lag}}
 +
-\underbrace{\log p_{\theta_{old}}(y_t\mid h_t) - \log q(y_t\mid h_t)}_{e_t\ \text{数值差异}}
+\underbrace{\log p_{\theta_{old}}(y_t\mid h_t) - \log q(y_t\mid h_t)}_{e_t\ \text{numerical discrepancy}}
 $$
 
 ```text
 q (vLLM @ θ_old)
-   │  e_t ：同权重、不同引擎 → 数值差异
+   │  e_t: same weights, different engine -> numerical discrepancy
    ▼
 p_θold (trainer @ θ_old)
-   │  ℓ_t ：同引擎、不同权重 → 策略滞后
+   │  ℓ_t: same engine, different weights -> policy lag
    ▼
 p_θ (trainer @ θ)
 ```
 
-这两项的行为完全不同：
+These two terms behave completely differently:
 
-|              | 数值差异 $e_t$     | 策略滞后 $\ell_t$          |
-| ------------ | ------------------ | -------------------------- |
-| 来源         | 引擎 kernel / 精度 | 训练器自己的更新           |
-| 训练中       | **基本恒定**       | **随累计更新增长**         |
-| 对梯度的偏差 | 近似固定的偏移     | 进入下一次更新，形成反馈环 |
-| 合适的修正   | 居中（centering）  | 比值加权 + 重同步          |
+|                    | Numerical Discrepancy $e_t$ | Policy Lag $\ell_t$                                 |
+| ------------------ | --------------------------- | --------------------------------------------------- |
+| Source             | Engine kernels / precision  | The trainer's own updates                           |
+| During training    | **Roughly constant**        | **Grows with accumulated updates**                  |
+| Effect on gradient | Roughly fixed offset        | Feeds into the next update, forming a feedback loop |
+| Right correction   | Centering                   | Ratio weighting + resync                            |
 
 ---
 
-## 4. 为什么策略滞后会自我放大
+## 4. Why Policy Lag Amplifies Itself
 
-策略滞后由训练器自己的更新产生。论文的分析是：居中消掉 drift 后，剩余偏差里的 token 项和 prefix 项**会进入下一次更新**，下一次更新又决定了下一步的 lag：
+Policy lag is generated by the trainer's own parameter updates. The paper's analysis shows that after centering removes drift, the token and prefix terms in the residual bias **feed directly into the next update**, and that next update determines the lag at the following step:
 
 ```text
-更新 Δ ──▶ lag ℓ 变大 ──▶ 残余偏差变大 ──▶ 下一次更新更偏 ──┐
-   ▲                                                        │
-   └────────────────────────────────────────────────────────┘
+update Δ ──▶ larger lag ℓ ──▶ larger residual bias ──▶ more biased next update ──┐
+   ▲                                                                              │
+   └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-推论之一：score centering 相对 importance sampling 多出来的更新范数里，有一个关于 $\eta k$（学习率 × 步数）的**正的二次项**。这和已知的"异步 GRPO 崩溃程度随 staleness × learning rate 增长"对得上。
+One consequence: the extra update norm of score centering relative to importance sampling contains a **positive quadratic term** in $\eta k$ (learning rate × steps). This lines up with the well-known empirical observation that async GRPO collapse worsens with staleness × learning rate.
 
-Ratio 加权可以切断这个环，但**只在 lag ratio 集中的时候有效**。论文用 ratio 的有效样本量（ESS）给出了有效范围的边界：
+Ratio weighting can break this feedback loop, **but only while the lag ratio stays concentrated**. The paper uses the effective sample size (ESS) of the lag ratio to mark the boundary of that valid regime:
 
 $$
 \mathrm{ESS} = \frac{1}{\mathbb{E}_q[\rho_t^2]},\qquad \rho_t = e^{\ell_t} = \frac{p_\theta}{p_{\theta_{old}}}
 $$
 
-**当 ESS 跌破 1/2 时，importance sampling 就失效了。** 在 Qwen3-1.7B 上，ratio 的重尾让这个时刻出现在第 11 步，比高斯近似的预测早 3 步，importance sampling 也正是在这一步离开噪声底。
+**Once ESS drops below 1/2, importance sampling breaks down.** On Qwen3-1.7B, heavy tails in the ratio cause this threshold to be crossed at step 11—3 steps earlier than a Gaussian approximation predicts—and that is the exact step where importance sampling departs from the noise floor.
 
 ---
 
-## 5. 实验能复现"同一修正，换个源就崩"
+## 5. Experiments Reproduce "Same Correction, Different Source, Collapse"
 
-设置（论文 §3.2）：
+Setup (paper §3.2):
 
-- 模型：Qwen3-0.6B / 1.7B，non-thinking 模式
-- 任务：Countdown，reward ±1
-- 每步 64 prompts × 8 samples，SGD，lr = 1e-2，40 步，每个配置跑 3 次
-- 采样器：
-  - 参考：vLLM BF16 + CUDA graphs（on-policy）
-  - 量化：FP8 权重（128×128 block）+ 动态激活量化 + FP8 KV cache
-  - 陈旧：BF16，每 64 步同步一次，所以 40 步内一直用初始权重 $\theta_0$
-- 温度 1、不截断，直接传 token ids
-- 偏差指标：与 on-policy 训练的全词表 KL ÷ 噪声底（两次独立 on-policy 训练之间的 KL）
+- Models: Qwen3-0.6B / 1.7B, non-thinking mode
+- Task: Countdown, reward ±1
+- 64 prompts × 8 samples per step, SGD, lr = 1e-2, 40 steps, 3 runs per configuration
+- Samplers:
+  - Reference: vLLM BF16 + CUDA graphs (on-policy)
+  - Quantized: FP8 weights (128×128 block) + dynamic activation quantization + FP8 KV cache
+  - Stale: BF16, synced every 64 steps, so it uses the initial weights $\theta_0$ throughout all 40 steps
+- Temperature 1, no truncation, token IDs passed directly
+- Deviation metric: full-vocabulary KL from on-policy training ÷ noise floor (KL between two independent on-policy runs)
 
-Qwen3-0.6B，第 40 步（Table 2）：
+Qwen3-0.6B at step 40 (Table 2):
 
-| 修正                | 量化：偏差 | 量化：准确率 | 陈旧：偏差 | 陈旧：准确率 |
-| ------------------- | ---------- | ------------ | ---------- | ------------ |
-| On-policy           | 1.00       | 46.5%        | 1.00       | 46.5%        |
-| Policy gradient     | 12.7       | 26.4%        | 345        | 0.2%         |
-| PPO（batch 参考）   | 14.3       | 26.2%        | 699        | 0.0%         |
-| Importance sampling | 0.74       | 43.2%        | 4.50       | 20.9%        |
-| Score centering     | 0.80       | **46.5%**    | 31.7       | 12.2%        |
-| IS + centering      | 1.11       | 46.0%        | 2.10       | **32.0%**    |
-| **DLC**             | –          | –            | **1.93**   | 31.7%        |
+| Correction            | Quantized: Dev. | Quantized: Acc. | Stale: Dev. | Stale: Acc. |
+| --------------------- | --------------- | --------------- | ----------- | ----------- |
+| On-policy             | 1.00            | 46.5%           | 1.00        | 46.5%       |
+| Policy gradient       | 12.7            | 26.4%           | 345         | 0.2%        |
+| PPO (batch reference) | 14.3            | 26.2%           | 699         | 0.0%        |
+| Importance sampling   | 0.74            | 43.2%           | 4.50        | 20.9%       |
+| Score centering       | 0.80            | **46.5%**       | 31.7        | 12.2%       |
+| IS + centering        | 1.11            | 46.0%           | 2.10        | **32.0%**   |
+| **DLC**               | –               | –               | **1.93**    | 31.7%       |
 
-看 score centering 这一行：量化下和 on-policy 打平，陈旧下偏差 31.7 倍、准确率只剩 12.2%。数值差异是常数，居中就够；策略滞后会放大，居中压不住。
+Look at the score centering row: under quantization it ties on-policy, while under staleness its deviation jumps to 31.7× and accuracy plunges to 12.2%. Numerical discrepancy is constant, so centering is enough; policy lag self-amplifies, and centering cannot hold it back.
 
 ---
 
-## 6. DLC：一种误差配一种修正
+## 6. DLC: Matching Each Error to the Right Correction
 
-Discrepancy-Lag Correction 的思路是**按层分配**：
+The idea behind Discrepancy-Lag Correction (DLC) is **layer-by-layer assignment**:
 
-1. **策略滞后**在环内 → 用 lag ratio $\rho_t = p_\theta/p_{\theta_{old}}$ 加权（PPO clip，参考策略是**采样器的权重**，不是 batch 开始时的 trainer）；
-2. **数值差异**是常数 → 减去采样器下加权 score 的期望（居中）；
-3. 算法够不到的那部分 lag → 交还给基础设施：**ESS &lt; 1/2 时把 trainer 权重拷给 sampler**。
+1. **Policy lag** sits inside the feedback loop → weight by the lag ratio $\rho_t = p_\theta/p_{\theta_{old}}$ (PPO clipping, with the reference policy set to the **sampler's weights**, not the trainer at the start of the batch);
+2. **Numerical discrepancy** is constant → subtract the expected weighted score under the sampler (centering);
+3. Lag beyond what the algorithm can correct → hand it back to infrastructure: **copy trainer weights to the sampler whenever ESS &lt; 1/2**.
 
-更新式（论文 Eq.6）：
+The update rule (paper Eq.6):
 
 $$
 \hat g_{\mathrm{DLC}} = \sum_t A_t\left(m_t\,\rho_t\,s_t - C_t\right),\qquad
 C_t = \sum_{v\in H}\left(q_v\,m_v\,\rho_v - \kappa\,p_\theta(v)\right)s_v
 $$
 
-- $m_t$：clip 指示。正 advantage 时 $\rho_t > 1+\varepsilon$ 丢掉；负 advantage 时 $\rho_t$ 离开 $[1-\varepsilon, c]$ 丢掉，$\varepsilon=0.2$，dual-clip $c=3$（verl 默认）
-- $H$：采样器报告 logprob 的 top-128 token
-- $\kappa = \dfrac{1-\sum_{H} q_v}{1-\sum_{H} p_{\theta_{old}}(v)}$：尾部质量比，尾部用 $\kappa\,p_{\theta_{old}}$ 近似 $q$
+- $m_t$: clipping indicator. For positive advantage, drop tokens with $\rho_t > 1+\varepsilon$; for negative advantage, drop tokens with $\rho_t$ outside $[1-\varepsilon, c]$, with $\varepsilon=0.2$ and dual-clip $c=3$ (verl defaults)
+- $H$: the top-128 tokens whose logprobs are reported by the sampler
+- $\kappa = \dfrac{1-\sum_{H} q_v}{1-\sum_{H} p_{\theta_{old}}(v)}$: tail mass ratio, approximating $q$ in the tail with $\kappa\,p_{\theta_{old}}$
 
-它在两个极限下退化成已知方法，这也是一个很好的正确性检查：
+It reduces to known methods in both limits, which also serves as a clean sanity check:
 
-- $\theta=\theta_{old}$：$\rho=1$，clip 不触发，$C_t$ 就是 score centering 减去的均值 → **退化为 score centering**
-- $q=p_{\theta_{old}}$：$\kappa=1$，$C_t=0$ → **退化为以采样器权重为参考的 PPO**
+- $\theta=\theta_{old}$: $\rho=1$, clipping never triggers, and $C_t$ is simply the mean subtracted by score centering → **reduces to score centering**
+- $q=p_{\theta_{old}}$: $\kappa=1$ and $C_t=0$ → **reduces to PPO referenced against the sampler weights**
 
-代价：每步多一次 trainer 在 $\theta_{old}$ 上的 forward，外加存 top-128 logprob。超参只有 3 个：clip 0.2、head 128、重同步阈值 1/2。
+The overhead: one extra trainer forward pass at $\theta_{old}$ per step, plus storing top-128 logprobs. There are only three hyperparameters: clip 0.2, head size 128, and resync threshold 1/2.
 
 ---
 
-## 7. 训练循环（Algorithm 1）
+## 7. Training Loop (Algorithm 1)
 
 ```text
-输入: trainer 权重 θ, sampler 权重 θ_old, 组内 advantage A
+Input: trainer weights θ, sampler weights θ_old, group advantage A
 
-1. sampler@θ_old 采样，记录每个采样 token 的 log q，以及 top-128 token 的 log q
-2. trainer 在 θ_old 上 forward，得到相同 token 的 log p_θold
-3. 按 Eq.2 拆出 ℓ_t 和 e_t
-4. 计算 lag ratio ρ_t = exp(ℓ_t) 的 ESS = 1 / E_q[ρ_t²]
-5. 对 Σ_t A_t (m_t ρ_t s_t − C_t) 做一步 SGD
+1. Sample from sampler@θ_old; record log q for each sampled token and log q for the top-128 tokens
+2. Run a trainer forward pass at θ_old to get log p_θold on the same tokens
+3. Decompose into ℓ_t and e_t via Eq.2
+4. Compute ESS = 1 / E_q[ρ_t²] for the lag ratio ρ_t = exp(ℓ_t)
+5. Take one SGD step on Σ_t A_t (m_t ρ_t s_t − C_t)
 6. if ESS < 0.5:
-       把 θ 拷给 sampler，θ_old ← θ
+       copy θ to sampler, θ_old ← θ
 ```
 
-注意第 6 步不是固定间隔。在 Qwen3-1.7B 上，3 次 DLC 运行在 40 步内各只重同步了一次（分别在第 20、35、36 步）。论文估算，如果用固定间隔，importance sampling 得每 11 步同步一次才能留在有效范围内。
+Notice that step 6 is not a fixed interval. On Qwen3-1.7B, each of the three DLC runs resynced only once over 40 steps (at steps 20, 35, and 36, respectively). The paper estimates that with a fixed schedule, importance sampling would have to resync every 11 steps just to stay inside its valid regime.
 
 ---
 
-## 8. Loss 怎么写
+## 8. How to Write the Loss
 
-论文附录 L 给出了一次 backward 就能得到 $\hat g_{\mathrm{DLC}}$ 的 loss：在 verl 的 PPO loss（参考取 $\theta_{old}$）上加一个带 stop-gradient 的居中项：
+Appendix L of the paper gives a loss that yields $\hat g_{\mathrm{DLC}}$ in a single backward pass: take verl's PPO loss (referenced at $\theta_{old}$) and add a stop-gradient centering term:
 
 $$
 L_{\mathrm{DLC}} = L_{\mathrm{PPO}} + \sum_t A_t \sum_{v\in H} \mathrm{sg}\!\left(q_v\,m_v\,\rho_v - \kappa\,p_\theta(v)\right)\log p_\theta(v\mid h_t)
 $$
 
-下面是我按 Eq.6 和 Eq.43 写的 PyTorch 草稿，**不是论文官方代码**，只是为了把公式落到张量上看清楚每一项。真正训练请以 [官方仓库](https://github.com/Skylanding/Training-Inference-Mismatch) 为准。
+Below is a PyTorch draft I wrote directly from Eq.6 and Eq.43. **It is not the official paper code**—it is just meant to map every term in the equation onto concrete tensors. For actual training, refer to the [official repository](https://github.com/Skylanding/Training-Inference-Mismatch).
 
 ```python
 import torch
 
 def dlc_loss(
-    logp_new_tok,    # [N]     log p_θ(y_t)，带梯度
-    logp_old_tok,    # [N]     log p_θold(y_t)，trainer 在旧权重上的 forward，无梯度
+    logp_new_tok,    # [N]     log p_θ(y_t), with grad
+    logp_old_tok,    # [N]     log p_θold(y_t), trainer forward on old weights, no grad
     adv,             # [N]     A_t
-    logp_new_head,   # [N, K]  log p_θ(v)，v ∈ H（top-K），带梯度
-    logp_old_head,   # [N, K]  log p_θold(v)，无梯度
-    logq_head,       # [N, K]  采样器报告的 log q(v)，无梯度
+    logp_new_head,   # [N, K]  log p_θ(v), v ∈ H (top-K), with grad
+    logp_old_head,   # [N, K]  log p_θold(v), no grad
+    logq_head,       # [N, K]  log q(v) reported by sampler, no grad
     eps: float = 0.2,
     dual_c: float = 3.0,
 ):
-    # 策略滞后与 lag ratio，按 verl 的做法 clamp 到 [e^-20, e^20]
+    # Policy lag and lag ratio, clamped to [e^-20, e^20] following verl
     lag = (logp_new_tok - logp_old_tok).clamp(-20, 20)
     rho = lag.exp()
 
-    # PPO 部分（参考策略 = 采样器权重 θ_old）
+    # PPO term (reference policy = sampler weights θ_old)
     def clip_mask(r, a):
         pos = (a >= 0) & (r <= 1 + eps)
         neg = (a < 0) & (r >= 1 - eps) & (r <= dual_c)
         return (pos | neg).float()
 
     m_tok = clip_mask(rho.detach(), adv)
-    # 梯度 = -m ρ A ∇log p_θ，因为 ∇ρ = ρ ∇log p_θ
+    # Gradient = -m ρ A ∇log p_θ, since ∇ρ = ρ ∇log p_θ
     loss_ppo = -(m_tok * rho * adv)
 
-    # 居中项 C_t
+    # Centering term C_t
     with torch.no_grad():
         q_head = logq_head.exp()
         p_old_head = logp_old_head.exp()
@@ -268,7 +268,7 @@ def dlc_loss(
 
         rho_head = (logp_new_head - logp_old_head).clamp(-20, 20).exp()          # [N, K]
         a_b = adv.unsqueeze(-1).expand_as(rho_head)
-        m_head = clip_mask(rho_head, a_b)                                         # 跟随 A_t 的符号
+        m_head = clip_mask(rho_head, a_b)                                         # follows sign of A_t
         p_new_head = logp_new_head.exp()
         coef = q_head * m_head * rho_head - kappa.unsqueeze(-1) * p_new_head      # sg(...)
 
@@ -280,43 +280,43 @@ def dlc_loss(
 @torch.no_grad()
 def lag_ess(logp_new_tok, logp_old_tok):
     rho = (logp_new_tok - logp_old_tok).clamp(-20, 20).exp()
-    return 1.0 / (rho.pow(2).mean())   # < 0.5 时触发重同步
+    return 1.0 / (rho.pow(2).mean())   # trigger resync when < 0.5
 ```
 
-几个实现上的细节：
+A few implementation details worth noting:
 
-- **$\rho$ 的分母是 $p_{\theta_{old}}$，不是 $q$。** 这是 DLC 和 truncated IS / VCPO 的本质区别：分母用 $q$，数值差异也会被一起加权和截断；分母用 $p_{\theta_{old}}$，只有 lag 进入权重。
-- `m_head` 必须跟随**当前 token 的 advantage 符号**来选 clip 区间，论文附录 L 对此有说明。
-- 所有项按 batch 内 token 取平均，和 PPO loss 的归一化方式保持一致。
-- `logp_old_*` 必须来自 **trainer 的数值实现**，不能直接用 vLLM 返回的 logprob，否则 $e_t$ 和 $\ell_t$ 又混在一起了。
-
----
-
-## 9. 结果
-
-Qwen3-0.6B，陈旧采样器：
-
-- DLC 第 40 步偏差 1.93 倍噪声底，准确率 31.7%
-- IS + centering 是 2.10 倍、32.0%，两者基本打平
-- 量化 + 陈旧同时存在时：DLC 2.17、IS + centering 2.61
-
-Qwen3-1.7B 上差距更明显：DLC 到第 40 步都保持在噪声底的 1.2 倍以内；importance sampling 加上同样阈值的重同步后，偏差从 115 倍降到 2.6 倍。论文还指出，重同步能防住单纯 clip 防不住的崩溃，而**在采样器前缀上测的 KL 看不出这些崩溃**。这一点对日常监控很重要。
+- **The denominator of $\rho$ is $p_{\theta_{old}}$, not $q$.** That is the essential difference between DLC and truncated IS / VCPO: putting $q$ in the denominator weights and clips numerical discrepancy along with lag; putting $p_{\theta_{old}}$ in the denominator puts only lag into the ratio.
+- `m_head` must follow the **sign of the current token's advantage** when choosing the clipping interval, as noted in Appendix L of the paper.
+- All terms are averaged over tokens in the batch, matching the normalization of the PPO loss.
+- `logp_old_*` must come from **the trainer's own numerical implementation**, not directly from vLLM's returned logprobs—otherwise $e_t$ and $\ell_t$ get mixed back together.
 
 ---
 
-## 10. 对工程实践的启发
+## 9. Results
 
-1. **先把基础设施层的不一致清干净**：传 token ids、报告真实采样分布、batch 组成与结果无关。这些不该交给算法去补。
-2. **多跑一次 trainer@θ_old 的 forward 很值。** 有了它才能把 $e_t$ 和 $\ell_t$ 分开监控：$|e_t|$ 应该基本平稳，$\|\ell_t\|$ 随更新增长。如果 $|e_t|$ 也在漂，先查引擎配置。
-3. **用 lag ratio 的 ESS 驱动权重同步**，不用固定间隔。ESS 是一个便宜、可解释的触发器。
-4. **PPO 的参考策略选哪个很关键。** 参考取"batch 前的 trainer"时，比值里既没有数值差异也没有 lag，陈旧场景下偏差到了 699 倍；取采样器权重，才能真正对 lag 加权。
-5. **不要只看 sampler 前缀上的 KL。** 论文明确指出它会漏掉 per-token 修正留下的崩溃。
+Qwen3-0.6B with a stale sampler:
 
-局限也要说清楚：实验是 40 步的短训练，模型最大 1.7B，任务是 Countdown；更长训练、更大模型、MoE（router replay 带来的额外不一致）下表现如何，还需要更多验证。
+- At step 40, DLC has 1.93× noise-floor deviation and 31.7% accuracy
+- IS + centering gets 2.10× and 32.0%—essentially a tie
+- When quantization and staleness are combined: DLC gets 2.17 vs. 2.61 for IS + centering
+
+On Qwen3-1.7B, the gap widens: DLC stays within 1.2× of the noise floor all the way to step 40. Adding resync at the same threshold to importance sampling cuts its deviation from 115× down to 2.6×. The paper also points out that resync prevents collapses that clipping alone cannot stop—and that **KL measured on sampler prefixes fails to reveal these collapses**. That is an important caveat for day-to-day monitoring.
 
 ---
 
-## 参考
+## 10. Takeaways for Engineering Practice
 
-- [On the Origin and Evolution of Training-Inference Mismatch in LLM Reinforcement Learning（arXiv:2610.40945）](https://arxiv.org/abs/2610.40945)
-- [官方代码：Skylanding/Training-Inference-Mismatch](https://github.com/Skylanding/Training-Inference-Mismatch)
+1. **Clean up infrastructure-level mismatch first**: pass token IDs, report the true sampling distribution, and keep batch composition independent of outcomes. Algorithms shouldn't be compensating for these.
+2. **The extra trainer@θ_old forward pass is well worth it.** It lets you monitor $e_t$ and $\ell_t$ separately: $|e_t|$ should stay roughly flat while $\|\ell_t\|$ grows with updates. If $|e_t|$ is drifting too, check your engine configuration first.
+3. **Drive weight syncs with the lag ratio's ESS**, not a fixed step interval. ESS is a cheap, interpretable trigger.
+4. **Choosing the right PPO reference policy matters enormously.** Using "the trainer before the batch" as the reference leaves both numerical discrepancy and lag out of the ratio, pushing stale-sampler deviation to 699×; using the sampler's weights is what actually weights for lag.
+5. **Don't rely solely on KL over sampler prefixes.** The paper shows explicitly that it misses collapses left behind by per-token corrections.
+
+To be clear about limitations: these experiments are short 40-step runs on models up to 1.7B on Countdown. How well this holds up over longer runs, larger models, and MoE architectures (where router replay introduces extra mismatch) still needs further validation.
+
+---
+
+## References
+
+- [On the Origin and Evolution of Training-Inference Mismatch in LLM Reinforcement Learning (arXiv:2610.40945)](https://arxiv.org/abs/2610.40945)
+- [Official code: Skylanding/Training-Inference-Mismatch](https://github.com/Skylanding/Training-Inference-Mismatch)

@@ -1,6 +1,6 @@
 ---
-title: "不确定就全量：Cloudflare DNS 定向构建里的证明、合并与 soft commit"
-description: "规划器只选能与全量构建字节级一致的最小工作，调度器只做加法合并，Kafka 用 soft commit 保证不丢变更。"
+title: "When in Doubt, Rebuild Everything: Proofs, Merging, and Soft Commits in Cloudflare's Targeted DNS Builds"
+description: "The planner chooses only the smallest build provably byte-identical to a full rebuild, the scheduler merges additively, and Kafka soft commits ensure no change is dropped."
 date: "2026-11-10"
 author: "Lios09"
 tags:
@@ -14,128 +14,128 @@ published: true
 featured: false
 ---
 
-## 1. 全量构建最简单，也最先跟不上区的规模
+## 1. Full Builds Are the Simplest—and the First to Break as Zones Scale
 
-[How we halved DNS build delay and cut memory use by 85%](https://blog.cloudflare.com/dns-targeted-zone-builds/)发布于 2026-11-02，作者是 Alex Fattouche。它接的是同一作者 2022-05-25 的[另一篇](https://blog.cloudflare.com/dns-build-improvement/)：那时 Zone Builder 已经把「改一条 DNS 记录」从全量重建改成了 per-record build。2022 年的数字是：Zone Builder 大约每秒收到 250 条记录变更；per-record 构建平均比全量快 150 倍；在一个百万条记录的测试区上，快 4,250 倍（单条 6 到 8 毫秒，全量大约 34 秒）。那篇文章结尾说，下一步显然是对区域设置做同样的事，并计划引入一套批处理，减少对数据库和 Quicksilver 的查询次数。
+[How we halved DNS build delay and cut memory use by 85%](https://blog.cloudflare.com/dns-targeted-zone-builds/) was published on 2026-11-02 by Alex Fattouche. It follows up on [an earlier post](https://blog.cloudflare.com/dns-build-improvement/) by the same author from 2022-05-25, when Zone Builder had already moved single DNS record edits from full zone rebuilds to per-record builds. The 2022 numbers: Zone Builder received roughly 250 record changes per second; per-record builds were 150x faster than full builds on average; and on a one-million-record test zone, they were 4,250x faster (6 to 8 ms for a single record versus about 34 seconds for a full build). That post closed by noting that the obvious next step was doing the same for zone settings, alongside introducing a batching layer to reduce queries to the database and Quicksilver.
 
-四年后，2026 年的文章写：Zone Builder 大约每秒收到 700 条记录变更，接近当时的三倍，另外大约还有 100 个其他事件，比如区域设置变更。但作者立刻把主语从「事件有多少」拧到「事件要做多少活」：有的区现在已经超过两千万条记录，而且他们预期会继续涨到数亿条。事件数量从来不是真正的问题；真正的问题是，某些事件所需的工作量会跟着区的规模一起涨。
+Four years later, the 2026 post reports that Zone Builder receives roughly 700 record changes per second—nearly triple the 2022 rate—plus around 100 other events such as zone setting changes. Yet the author immediately shifts the focus from "how many events arrive" to "how much work an event requires": some zones now hold more than 20 million records, and Cloudflare expects them to grow into the hundreds of millions. Event volume was never the real problem; the real problem is that the work required by certain events scales with zone size.
 
-一次构建（build）的定义写得很清楚：读取当前数据库状态，转成边缘使用的格式，再把任何变化写入 [Quicksilver](https://blog.cloudflare.com/introducing-quicksilver-configuration-distribution-at-internet-scale/)。2020-03-30 的介绍文把 Quicksilver 写成 Cloudflare 自研的、用 LMDB 做存储、按 fan-out 把配置复制到各数据中心的分布式键值存储；2026 年这篇则把它称作「our distributed key-value store」，权威 DNS 服务器从这里读取答案。构建完成延迟统计到「Zone Builder 写完 Quicksilver」为止，不包括随后在网络各处的分发时间——作者明确说，那一部分随地点变化，而且不受这次改动影响。
+The post defines a build clearly: read current database state, transform it into the format used at the edge, and write any changes to [Quicksilver](https://blog.cloudflare.com/introducing-quicksilver-configuration-distribution-at-internet-scale/). The 2020-03-30 introductory post describes Quicksilver as Cloudflare's in-house distributed key-value store backed by LMDB that fans out configuration updates to data centers; the 2026 post refers to it simply as "our distributed key-value store," from which authoritative DNS servers read answers. Build completion delay is measured up to the moment Zone Builder finishes writing to Quicksilver, excluding subsequent distribution across the network—the author explicitly notes that propagation varies by location and is unaffected by this work.
 
-原始 Zone Builder 有一个非常有用的性质：它不需要知道区为什么变了。它只从当前数据库状态重建期望状态：
+The original Zone Builder had a very useful property: it did not need to know why a zone had changed. It simply reconstructed desired state from the current database:
 
-1. 读取当前区和它的设置；
-2. 读取区里的每一条 DNS 记录；
-3. 把这些记录转成 Quicksilver key；
-4. 和已经存在的 key 做比较；
-5. 删掉过期的，写下变化的，更新区的元数据。
+1. Read the current zone and its settings;
+2. Read every DNS record in the zone;
+3. Convert those records into Quicksilver keys;
+4. Diff them against the existing keys;
+5. Delete stale keys, write changed ones, and update zone metadata.
 
-最后一次写入确实只包含变化的 key。可是一次全量构建仍然要读取、编码并比较每一条记录，并且在此期间把整个区放进内存。小区很便宜；对「有数千万条记录」的最大区来说，区已经无法完整放进内存。作者后文会解释他们怎么处理这种区，但代价很清楚：正确性来自「每次都从真相源重算」，性能则和区的大小绑在一起。
+The final write did contain only the changed keys. Even so, a full build still had to read, encode, and compare every record while holding the entire zone in memory. That is cheap for small zones; for the largest zones with tens of millions of records, the entire zone can no longer fit in memory. The author later explains how they handle those zones, but the trade-off is stark: correctness came from recomputing from the source of truth every time, while performance stayed tied to zone size.
 
-区域设置让「只重建改过的那部分」更难。文章举的例子是 Universal SSL：打开或关闭它会更新元数据，还可能改写区顶点（apex，也就是 `example.com` 这种裸域名）上的 CAA 记录。CAA 用来告诉证书颁发机构是否可以为这个域签发证书。记录事件通常能指出改了哪一条；区域事件却可能来自许多 Cloudflare 产品，不一定说明区为什么变了，还可能改动「同名的多个区」共享的那份数据。选多了浪费容量，选少了会在边缘留下过期或不正确的 DNS 数据。
+Zone settings make "rebuild only what changed" much harder. The post uses Universal SSL as an example: toggling it updates metadata and can also rewrite CAA records at the zone apex (the bare domain, such as `example.com`). CAA records tell certificate authorities whether they are allowed to issue certificates for that domain. Record events usually point to the exact record that changed; zone events can originate from many Cloudflare products, do not always explain why the zone changed, and may alter data shared by multiple zones with the same name. Scope the build too broadly and you waste capacity; scope it too narrowly and you leave stale or incorrect DNS data at the edge.
 
-所以这次工作的主语不是「再快一点」，而是「证明什么时候少干活仍然正确」。作者把它拆成五个必须先解决的问题：事件得说出改了什么；每种改动得映射到仍然正确的最小构建；构建必须考虑同名各区共享的数据；事件和真正开建之间数据库可能又变了；合并工作不能丢掉一条 Kafka 消息。
+The real theme of this work is therefore not "make it a bit faster," but "prove when doing less work is still correct." The author breaks it down into five problems that had to be solved first: events must state what changed; each change must map to the smallest build that remains correct; builds must account for data shared across same-name zones; the database may change again between an event and the actual build; and merging work must not drop a single Kafka message.
 
-![DNS 变更经数据库和 Kafka，由 DNS Kafka Aggregator 合并后进入 Zone Builder；规划器选择可证明安全的最小构建，执行前用新鲜快照再规划，统一调度器做加法合并，再把变化的 key 写入 Quicksilver](/posts/dns-build/pipeline.svg)
+![DNS changes flow through the database and Kafka, get merged by DNS Kafka Aggregator, and enter Zone Builder; the planner picks the smallest provably safe build, replans against a fresh snapshot before execution, the unified scheduler merges work additively, and only changed keys are written to Quicksilver](/posts/dns-build/pipeline.svg)
 
-管道本身并没有换一套新系统。客户通过 DNS Records API 或控制台改一条记录，或其他 Cloudflare 服务改一项区域设置；变更写入数据库；数据库变更或其他系统产生 Kafka 事件；DNS Kafka Aggregator 合并多个 topic，再送给 Zone Builder；Zone Builder 读出所需的区数据，转成权威服务器能理解的 key，和 Quicksilver 里已有的比较，只写变化的部分。作者强调这是简化视图：Zone Builder 并不是把数据库行直接拷到边缘，它会把记录和区域设置合在一起，套上 DNS 服务规则，再把结果组织成权威服务器能快速读取的形状。
+The pipeline itself was not replaced with a brand-new system. A customer edits a record via the DNS Records API or dashboard, or another Cloudflare service updates a zone setting; the change is written to the database; database changes or other systems emit Kafka events; the DNS Kafka Aggregator merges multiple topics and forwards them to Zone Builder; Zone Builder reads the necessary zone data, converts it into keys authoritative servers understand, diffs against what is already in Quicksilver, and writes only the delta. The author stresses that this is a simplified view: Zone Builder is not copying database rows verbatim to the edge. It combines records with zone settings, applies DNS serving rules, and lays out the result in a shape authoritative servers can read quickly.
 
 ---
 
-## 2. 五种构建，以及「字节级一致否则退回全量」
+## 2. Five Build Types, and "Byte-Identical or Fall Back to Full"
 
-要少干活，事件就得先变得更具体。他们改了事件生产者，让它带上变化的区域字段和设置，并在能够拿到时附上旧值和新值；接着沿着生成 DNS 输出的代码，追溯每项设置可能影响什么，再给它分类。
+To do less work, events first had to become more specific. The team updated event producers to include the changed zone fields and settings—along with old and new values whenever available—then traced the DNS output generation code to see what each setting could affect and classified them accordingly.
 
-不是每一种事件都能这么具体。有些数据库函数只更新一个时间戳，相当于说「这个区有什么东西变了」。有时这只是无害的簿记，有时却意味着数据在别处改过、必须重新读一遍。这两种情况在事件上看起来一模一样。在能够识别调用方和意图之前，只改了时间戳的更新仍然会触发全量构建。同样的规则也适用于缺失细节、未知事件，或任何可能影响区里任意记录的变更。作者把规划器的性格写成一句原则：**The planner never turns uncertainty into less work.** 不确定，就不要把它翻译成更少的工作。
+Not every event can be that specific. Some database functions only bump a timestamp, effectively saying "something in this zone changed." Sometimes that is harmless bookkeeping; other times it means data changed elsewhere and has to be reread. The two cases look identical in the event stream. Until callers and intent can be identified, timestamp-only updates continue to trigger full builds. The same rule applies to missing details, unknown events, or any change that could affect arbitrary records in the zone. The author distills the planner's personality into a single principle: **The planner never turns uncertainty into less work.**
 
-Quicksilver 的输出在这里有两部分。记录 key 保存一个区、一个名字下的 DNS 答案；另有一个较小的共享元数据 key，告诉权威服务器怎么使用这个区，包括去哪里找 nameserver、通配符这类特殊记录。有的事件只改记录 key，有的必须两边一起更新。有了这个区分，规划器就可以在五种构建里选一种：
+Quicksilver output has two parts here. Record keys store DNS answers for a given zone and name; a smaller shared metadata key tells authoritative servers how to use the zone, including where to find special records such as nameservers and wildcards. Some events touch only record keys, while others must update both. With that split in place, the planner chooses among five build types:
 
-| 构建类型               | 做什么                                                         | 典型触发                                    |
-| ---------------------- | -------------------------------------------------------------- | ------------------------------------------- |
-| Resources only         | 重建指定 DNS 名字（他们称为 resource）上的记录，不改区域元数据 | 普通的 A、AAAA、TXT、CNAME 变更通常走这条路 |
-| Resources and metadata | 重建指定名字，并更新共享元数据                                 | nameserver 和通配符变更                     |
-| Apex and metadata      | 重建区顶点与元数据                                             | Universal SSL 这类设置可以走这条路          |
-| Purge                  | 移除一个不应再被发布的区                                       | 区对当前网络不再发布                        |
-| Full zone              | 重建每一条记录                                                 | 更小的工作无法被证明安全时                  |
+| Build type             | What it does                                                                | Typical trigger                                                |
+| ---------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| Resources only         | Rebuilds records for specific DNS names (resources), leaving metadata alone | Typical A, AAAA, TXT, and CNAME changes usually take this path |
+| Resources and metadata | Rebuilds specific names and updates shared metadata                         | Nameserver and wildcard changes                                |
+| Apex and metadata      | Rebuilds the zone apex and metadata                                         | Settings like Universal SSL can use this path                  |
+| Purge                  | Removes a zone that should no longer be published                           | Zone is no longer published on the current network             |
+| Full zone              | Rebuilds every record in the zone                                           | When smaller work cannot be proven safe                        |
 
-规则本身很简单，也是整篇文章最值得记住的一句：定向构建写出的每个 key，都必须和一次全量构建写出的结果字节级一致；如果不能证明这一点，就做全量构建。
+The rule itself is simple, and it is the single line most worth remembering from the entire post: every key written by a targeted build must be byte-for-byte identical to what a full build would write; if that cannot be proven, do a full build.
 
-清理旧状态的方式和 2022 年的 per-record 构建相同。记录事件会带上已删除的记录，以及被更新记录的旧版本；Zone Builder 再扫描它即将重建的每个名字下、Quicksilver 里已有的 key，删掉新构建没有写出的那些。2022 年他们就吃过这个亏：当时 PGQ 产生的更新事件只包含新记录，记录改名之后，旧名字无法从 Quicksilver 里清掉，后来是靠把这类更新拆成一条创建加一条删除才补上信息。定向构建能成立，依赖的不只是「少读几条记录」，还依赖事件里带着足够的「以前是什么」。
+Cleaning up old state works the same way as in the 2022 per-record builds. Record events carry deleted records as well as the previous versions of updated records; Zone Builder then scans existing Quicksilver keys under every name it is about to rebuild and deletes anything the new build does not emit. They learned this the hard way back in 2022: PGQ update events at the time carried only the new record, so renaming a record left the old name stuck in Quicksilver until they split such updates into a create plus a delete. Targeted builds work not just because you read fewer records, but because events carry enough information about what used to be there.
 
-全量构建仍然必要。一种情况是变更可能影响区里任何地方的记录；另一种是一个区可能需要第一次被发布，必须把每条记录都写出去。对小区来说，全量构建本身也并不贵。
+Full builds are still necessary. One case is a change that could affect records anywhere in the zone; another is a zone being published for the first time, where every record has to be written out. And for small zones, a full build is inexpensive anyway.
 
-还有一个刻意留下的例外。一次全量构建会同时把数据库里的全部记录和 Quicksilver 里该区已有的全部 key 放进内存，而最大的那些区放不下。超过一个固定的记录数阈值之后，Zone Builder 不再升级到全量构建，而是重建顶点、元数据，以及排队事件里指出的每一个名字。作者接受这个取舍，因为对这些区做全量构建根本完成不了，重试期间还会拖住同一 Kafka 分区上别人的变更。许多「本该全量」的情形来自多个区共享一个名字，而 zone hold 通过阻止同一个名字被加到另一个账户，降低了这种风险。剩下的罕见情形，比如在另一个网络上启用一个区，他们可以手工重建区里的个别名字。文章没有写出这个记录数阈值是多少，所以我也不去猜。
+There is one deliberate exception. A full build holds both every database record and every existing Quicksilver key for the zone in memory at the same time, and the largest zones simply do not fit. Above a fixed record-count threshold, Zone Builder stops escalating to a full build and instead rebuilds the apex, metadata, and every name mentioned by queued events. The author accepts this trade-off because a full build on those zones cannot finish anyway, and retries would block other customers' changes on the same Kafka partition. Many cases that would otherwise require a full build arise from multiple zones sharing a single name, and zone hold reduces that risk by blocking the same name from being added to another account. For rare remaining cases—such as enabling a zone on another network—they can manually rebuild individual names in the zone. The post does not disclose that record-count threshold, so I will not guess it.
 
 ```mermaid
 flowchart TD
-ev[事件到达规划器] --> known{能证明它会影响哪些名字、<br/>会不会改共享元数据吗?}
-known -->|不能：缺细节、未知事件、<br/>只更新了时间戳、或可能影响区里任意记录| full[Full zone]
-known -->|区对当前网络不应再发布| purge[Purge]
-known -->|普通 A / AAAA / TXT / CNAME| res[Resources only]
-known -->|nameserver 或通配符| resmeta[Resources and metadata]
-known -->|Universal SSL 等可走顶点路径的设置| apex[Apex and metadata]
-res --> eq{定向写出的每个 key<br/>能证明与全量字节级一致?}
+ev["Event arrives at planner"] --> known{"Can we prove which names are affected<br/>and whether shared metadata changes?"}
+known -->|"No: missing details, unknown event,<br/>timestamp-only update, or any record may change"| full["Full zone"]
+known -->|"Zone should no longer be published on this network"| purge["Purge"]
+known -->|"Typical A / AAAA / TXT / CNAME"| res["Resources only"]
+known -->|"Nameserver or wildcard"| resmeta["Resources and metadata"]
+known -->|"Settings like Universal SSL that can use the apex path"| apex["Apex and metadata"]
+res --> eq{"Can every key written by the targeted build<br/>be proven byte-identical to a full build?"}
 resmeta --> eq
 apex --> eq
-eq -->|不能| full
-eq -->|能| run[执行这次定向构建]
+eq -->|"No"| full
+eq -->|"Yes"| run["Execute this targeted build"]
 ```
 
-这张图是按官方分类画的示意，不是他们仓库里的状态机。盒子上的「通常」「可以」也不能丢掉：普通记录变更「usually」走 Resources only，Universal SSL「can use」Apex and metadata，规划器真正执行的是那条字节级一致的证明，而不是一张固定的查找表。
+This diagram is an illustration drawn from the official categories, not a state machine lifted from their repository. Keep the hedges too: ordinary record changes "usually" take Resources only, and Universal SSL "can use" Apex and metadata. What the planner actually enforces is the byte-identical proof, not a static lookup table.
 
 ---
 
-## 3. 同名多区、两次规划，以及只做加法的统一调度器
+## 3. Same-Name Zones, Two-Stage Planning, and an Additive Unified Scheduler
 
-Quicksilver 把每个区的记录 key 分开存，但又为每一个公开域名准备了一份所有 Cloudflare 区共享的元数据 key。这份 key 像目录：它告诉权威服务器，回答查询时可以使用哪些内部区 ID。
+Quicksilver stores each zone's record keys separately, but keeps a single shared metadata key per public domain across all Cloudflare zones. That key acts like a directory: it tells authoritative servers which internal zone IDs may be used when answering queries.
 
-为什么一个名字会对应多个区 ID？在客户开通、关闭和其他生命周期变化中，同一个公开域名下可能短暂存在多个 Cloudflare 区对象。他们用一套优先级策略，从中选出一个小而有界的集合来发布。文章举的例子是 `example.com` 下的四个内部区：Zone 101、202、303、404。元数据 key 当前列出 101、202、303；404 存在，但没有被选中。客户仍然只看见一个域名。
+Why can one domain name correspond to multiple zone IDs? During customer onboarding, offboarding, and other lifecycle transitions, several Cloudflare zone objects can temporarily coexist under the same public domain. A priority policy selects a small, bounded subset to publish. The post illustrates this with four internal zones for `example.com`: Zone 101, 202, 303, and 404. The metadata key currently lists 101, 202, and 303; 404 exists, but is not selected. The customer still sees a single domain.
 
-在 Zone 202 的 `www.example.com` 上改一条 TXT，只影响 Zone 202 自己的记录 key，元数据 key 不用动。nameserver 和通配符就不同了，因为元数据 key 里记录了和它们有关的信息，这类构建必须同时更新该区的记录和这份共享 key。
+Changing a TXT record on `www.example.com` in Zone 202 affects only Zone 202's own record key, leaving the metadata key untouched. Nameservers and wildcards are different: because the metadata key stores data tied to them, those builds must update both the zone's records and the shared key.
 
-执行时，Zone Builder 会再读一遍当前列表。如果它要写元数据 key，就会按这份新鲜视图重建整把 key，而不是在旧副本上打补丁。写入顺序也有规定：先写触发这次构建的那个区的记录，再写引用这些记录的元数据。作者没有展开这个顺序的理由；按这两类 key 的含义来理解，如果目录先指向还没写好的记录，中间会短暂不一致。
+At execution time, Zone Builder reads the current list again. Whenever it writes the metadata key, it rebuilds the entire key from that fresh view rather than patching an old copy. Write ordering is also fixed: write the records for the triggering zone first, then write the metadata that references them. The author does not spell out why, though given what the two key types mean, pointing the directory at records that have not been written yet would create a brief window of inconsistency.
 
-事件描述的是过去发生的事。构建可能还要等更多事件进来，数据库也可能已经又变了，所以规划会发生两次。事件先生成一份保守的工作清单；即将执行时，Zone Builder 再读取一份新鲜的发布快照：当前的区域设置、这个 Zone Builder 是否应当把该区发布到它对应的网络，以及哪些同名区 ID 应当出现在元数据 key 里。这里的「网络」是 Quicksilver 的一份隔离副本，对应一个环境；每个 Zone Builder 部署只写其中一个网络，而一个区可以在某些网络上启用、在另一些上不启用。作者举的例子是：一个区既可以在 Cloudflare 的全球网络上服务，也可以同时出现在 China Network 上。
+Events describe the past. A build may wait for more events to arrive, and the database may have moved on in the meantime, so planning happens twice. Events first produce a conservative work list; right before execution, Zone Builder fetches a fresh publishing snapshot: current zone settings, whether this Zone Builder should publish the zone to its target network, and which same-name zone IDs belong in the metadata key. Here, a "network" is an isolated copy of Quicksilver corresponding to an environment; each Zone Builder deployment writes to only one network, and a zone can be enabled on some networks while disabled on others. As an example, the author notes that a zone can be served on Cloudflare's global network and on the China Network at the same time.
 
-新鲜状态会以四种方式改写结果：
+Fresh state can reshape the build in four ways:
 
-1. 如果这个区现在具备了需要整区工作的特性，定向构建可以升级成全量构建；
-2. 如果这个区不应再发布到当前网络，构建可以变成 purge；
-3. 如果触发构建的那个区已经不再属于元数据 key，这次构建可以直接跳过；
-4. 一次元数据构建可以按当前候选集合重建共享 key。
+1. If the zone now has features requiring whole-zone work, a targeted build can escalate to a full build;
+2. If the zone should no longer be published on the current network, the build can turn into a purge;
+3. If the triggering zone no longer belongs in the metadata key, the build can be skipped altogether;
+4. A metadata build can rebuild the shared key from the current candidate set.
 
-新鲜读取来自数据库的只读副本（replica），以免构建和客户写入互相抢。Kafka 投递和数据库复制是独立前进的：事件可能在副本上看不见对应的库变更之前就到达。DNS Kafka Aggregator 会把事件延迟到足以覆盖正常滞后的程度，最后还有一次数据库检查：如果这个副本仍然落后，就拒绝这次读取。
+Fresh reads go to a database read replica so builds do not contend with customer writes. Kafka delivery and database replication progress independently, meaning an event can arrive before the corresponding database change is visible on the replica. The DNS Kafka Aggregator delays events long enough to cover normal replication lag, and a final database check rejects the read if the replica is still behind.
 
-以前，记录工作和全量区工作走两套调度器。各自都能合并自己那一类工作，却不能合并另一类。他们换成了一个统一调度器：规划器决定必须构建什么，调度器决定什么时候可以跑。
+Previously, record work and full-zone work went through two separate schedulers. Each could coalesce work of its own kind, but neither could merge across the boundary. They replaced both with a unified scheduler: the planner decides what must be built, and the scheduler decides when it can run.
 
-假如同一个区在开建之前又来了几条事件：`www.example.com` 的 A 记录变更要求重建这个名字；`*.example.com` 的通配符变更要求重建那个名字并更新共享元数据。调度器会把两个名字和元数据更新合并成一次构建。合并只增加工作：任何一条事件要求完整区，合并后的构建就变成全量；purge 覆盖所有重建，因为它期望的结果是「这个区不再被发布」。
+Suppose several events arrive for the same zone before a build starts: an A-record change on `www.example.com` asks to rebuild that name, and a wildcard change on `*.example.com` asks to rebuild that name plus shared metadata. The scheduler merges both names and the metadata update into a single build. Merging only adds work: if any event requires a full zone, the merged build becomes full; a purge overrides all rebuilds because its desired outcome is that the zone is no longer published.
 
-调度器把两样东西分开跟踪：必须执行的 DNS 工作，以及等待确认的 Kafka 消息。重试时两样都保留。即使一次全量构建或 purge 已经不再需要那些个别记录名，消息仍然挂在结果上，直到写入安全完成。换句话说，工作清单可以被吞并或覆盖，ack 清单不能因此变短。
+The scheduler tracks two things separately: the DNS work that must execute, and the Kafka messages waiting to be acknowledged. Both survive retries. Even after a full build or a purge makes individual record names redundant, those messages remain attached to the result until writes finish safely. In other words, the work list can be subsumed or overridden, but the ack list can never shrink because of it.
 
-2022 年计划过的那套「先攒一批再构建」的批处理，在统一调度器面前变得没有必要：它不会为了凑批次而等待，只在同一个区已经有工作排队时才合并新事件。
+With the unified scheduler in place, the batching scheme planned back in 2022 ("collect a batch before building") became unnecessary: the scheduler never waits just to form a batch, and merges incoming events only when work for that zone is already queued.
 
 ---
 
-## 4. Soft commit：完成可以乱序，提交位移必须是前缀
+## 4. Soft Commit: Out-of-Order Completion, Prefix-Only Commits
 
-一次很慢的构建，即使还有空闲 worker，也可能拖住不相干的客户。Kafka 把消息分成有序的分区，每个分区保存一个 committed offset：这一点之前的每条消息都已知完成。如果把这个位移推过尚未完成的工作，重启之后就可能丢掉一次客户变更。
+A single slow build can hold up unrelated customers even when idle workers are available. Kafka divides messages into ordered partitions, and each partition maintains a committed offset: every message up to that point is known to be complete. Advance that offset past unfinished work, and a restart can silently drop a customer change.
 
-他们使用的办法叫 soft committing。Fattouche 在 2020-09-15 的 [Secondary DNS - Deep Dive](https://blog.cloudflare.com/secondary-dns-deep-dive/) 里已经写过同一思路。当时的场景是 Zone Transferer 并发处理区传送：Kafka 只是一条 FIFO 队列，并发读者可能先完成并提交中间的消息；Kubernetes 的 pod 又是会消失的。如果先提交了 offset 2、再重启，offset 1 对应的那次传送就再也不会发生。2020 年的算法是：在内存里按 offset 维护一份已读消息的有序列表；传送完成时从列表里拿掉它；只有当它是列表里最老的那一条时，才真正提交这个 offset。2026 年把它用在 Zone Builder 上，表述几乎没变：一次构建可以乱序完成并在内存里被标成完成，但 Kafka 的提交位置只有在它前面的每条消息也都完成之后才向前移动。
+Their solution is soft committing. Fattouche had already written about the same idea in his 2020-09-15 post [Secondary DNS - Deep Dive](https://blog.cloudflare.com/secondary-dns-deep-dive/). There, the setting was Zone Transferer running zone transfers concurrently: Kafka is just a FIFO queue, concurrent readers can finish and commit a middle message first, and Kubernetes pods are ephemeral. If offset 2 commits and the pod restarts, the transfer for offset 1 never runs again. The 2020 algorithm kept an ordered in-memory list of read messages by offset, removed a message when its transfer finished, and actually committed the offset only when it was the oldest entry in the list. Applied to Zone Builder in 2026, the description is almost identical: a build can complete out of order and be marked complete in memory, while Kafka's committed position advances only once every preceding message has also completed.
 
-![Kafka 分区上 offset 1 已提交，offset 2 仍在运行并挡住水位，offset 3 到 6 已在内存中完成但不能提交；若此时进程重启，内存中的完成标记消失，将从 offset 2 重放](/posts/dns-build/soft-commit.svg)
+![On a Kafka partition, offset 1 is committed, offset 2 is still running and holds back the watermark, and offsets 3 through 6 are marked complete in memory but cannot be committed; if the process restarts now, the in-memory completion marks are lost and replay resumes from offset 2](/posts/dns-build/soft-commit.svg)
 
-Secondary DNS 那篇文章还补了一句分布式条件下的前提：这件事要在多副本里成立，Kafka 消息应当按 zone id 做 key，以保证同一个区总是由同一个消费者处理。2026 年这篇没有重述分区键是怎么选的，所以我只把它记成 2020 年已经写明的约束，不去断言今天的 Zone Builder 一定沿用同一个 key。
+The Secondary DNS post also noted a precondition in distributed deployments: for this to hold across replicas, Kafka messages should be keyed by zone ID so the same zone is always handled by the same consumer. The 2026 post does not restate how partition keys are chosen, so I record that strictly as a constraint documented in 2020 rather than asserting Zone Builder definitely uses the same key today.
 
-下面这段 Go 是我写的示意，用来演示「乱序完成、只推进连续前缀」。它不是 Zone Builder 的源码，也没有去连一台真的 Kafka。我用 Go 1.27.3 跑过，输出是这次实际得到的。
+The Go snippet below is my own illustration demonstrating "out-of-order completion, contiguous-prefix commit advancement." It is not Zone Builder's source code and does not talk to a real Kafka cluster. I ran it on Go 1.27.3, and the output below is from that run.
 
 ```go
-// 非官方实现 / 示意：演示 Kafka 分区上的 soft commit 低水位。
+// Unofficial / illustrative implementation: demonstrates the soft-commit low-water mark on a Kafka partition.
 package main
 
 import "fmt"
 
-// committed 是「此前每条消息都已完成」的最大 offset。
-// 只有连续完成的前缀推进后，才允许把 Kafka 的 committed position 往前移。
+// committed is the highest offset for which every prior message has completed.
+// Kafka's committed position may advance only after a contiguous completed prefix moves forward.
 type SoftCommit struct {
 	committed int
 	done      map[int]bool
@@ -157,86 +157,86 @@ func main() {
 	sc := NewSoftCommit()
 	for _, off := range []int{1, 3, 4, 5, 6, 2} {
 		sc.MarkComplete(off)
-		fmt.Printf("完成 offset %d 后，已提交水位=%d，重启将从 %d 重放\n",
+		fmt.Printf("After completing offset %d: committed watermark=%d, restart replays from %d\n",
 			off, sc.committed, sc.committed+1)
 	}
 }
 ```
 
-实际输出：
+Actual output:
 
 ```text
-完成 offset 1 后，已提交水位=1，重启将从 2 重放
-完成 offset 3 后，已提交水位=1，重启将从 2 重放
-完成 offset 4 后，已提交水位=1，重启将从 2 重放
-完成 offset 5 后，已提交水位=1，重启将从 2 重放
-完成 offset 6 后，已提交水位=1，重启将从 2 重放
-完成 offset 2 后，已提交水位=6，重启将从 7 重放
+After completing offset 1: committed watermark=1, restart replays from 2
+After completing offset 3: committed watermark=1, restart replays from 2
+After completing offset 4: committed watermark=1, restart replays from 2
+After completing offset 5: committed watermark=1, restart replays from 2
+After completing offset 6: committed watermark=1, restart replays from 2
+After completing offset 2: committed watermark=6, restart replays from 7
 ```
 
-offset 3 到 6 尽管先完成，水位仍停在 1；直到挡住前缀的 2 结束，水位才一次跳到 6。若在 2 仍未完成时进程重启，内存里 3 到 6 的「已完成」标记会消失，Kafka 仍停在水位 1，于是从 2 重放到 6。官方原文把这个取舍写得很干脆：他们故意选择重复劳动，而不是丢掉一次变更。
+Even though offsets 3 through 6 finish first, the watermark stays at 1; only once the blocking offset 2 completes does the watermark jump straight to 6. If the process restarts while 2 is still running, the in-memory completion marks for 3 through 6 disappear, Kafka remains at watermark 1, and replay runs from 2 through 6. The original post puts the trade-off bluntly: they deliberately choose duplicate work over losing a change.
 
-定向规划的价值，在这里不只是「少读一些记录」，还包括缩短「分区上最老那条未完成消息」卡住的时间。调度器另外还防止一个繁忙的区占走所有 worker：一个区构建完成后，它的下一次构建要等待一段按 Cloudflare 方案而不同的重建间隔（rebuild interval）；间隔里到来的变更会被合并进下一次构建。调度器通常执行这个间隔，但若排队的工作已经太老、快要塞住整个 Kafka 分区，它会让这些工作先跑。区锁和重试延迟仍然有效，失败的构建不会在紧密循环里反复执行。
+Targeted planning helps here not only by reading fewer records, but also by shortening how long the oldest unfinished message can pin a partition. The scheduler also keeps a single busy zone from hogging all workers: after a zone finishes building, its next build waits for a rebuild interval that varies by Cloudflare plan, and any changes arriving during that interval are merged into the next build. The scheduler normally enforces this interval, but if queued work has grown old enough to threaten stalling the entire Kafka partition, it lets that work run early. Zone locks and retry backoffs remain active so failing builds cannot spin in a tight loop.
 
-重放之所以安全，和第一节里全量构建的那个「有用性质」是同一件事：构建的真相来源是当前数据库状态，事件主要用来缩小工作范围，而不是当作一份必须按顺序应用的补丁。消息被重放时，规划器会再看一遍现在的库；它可能合并、升级、降级成 purge，或直接跳过，但不应把一条过期事件当成「还要再写入一次旧值」。
-
----
-
-## 5. 怎样证明定向输出等于全量输出
-
-更小的构建只有在产出同一份 DNS 数据时才有用。他们为 nameserver、通配符和顶点路径加了等价测试：每一次测试都从同一份数据库状态分别跑全量和定向构建，固定住依赖时间的值，再逐字节比较定向计划所拥有的每一个 Quicksilver key。规划器和调度器的测试覆盖分类、同名区、合并、purge 和升级。上线期间，他们还曾在每一次定向构建旁边再跑一次全量并比较输出。这按设计就是昂贵的——每次都要读完整的区——所以只用到后面的镜像比较能提供同样的信心为止。
-
-测试无法穷尽客户的每一种组合，于是每个发布也会经过一个镜像 Zone Builder。它消费生产环境的 Kafka 流、读取生产环境的数据库状态，但写入另一套不服务任何客户流量的 Quicksilver。比较器抽查 20% 的区，寻找缺失的 key、多余的 key，以及取值不同的 key。两套环境并不总在同一瞬间构建同一个区，所以一次暂时的不一致并不自动等于回归。他们寻找的是：两边都赶上之后仍然留下来的、新类型的差异。
-
-他们为此做了 DNS Mirror Dashboard，用来归类这些差异并保留调查用的例子。文章写明它跑在 Cloudflare 开发者平台上：一个 Worker 接收结果，Durable Objects 保存状态，Cloudflare Access 负责保护。正文对截图的描述是：在 234,313 个匹配的区上，差异率为 0.31%。差异率的定义是：比较发生的那一刻，生产和镜像至少在一个 key 上意见不同的区所占比例。其中多数是两边管道赶上之后就会消失的时间差，所以他们盯两件事：差异率保持低位，以及不再出现新种类的差异。
-
-镜像结果保持健康之后，他们按区名字的哈希逐步放开统一调度器，而不是按区 ID。对名字而不是 ID 做哈希，是为了让共享同一个名字的所有区落在同一套调度器上，避免两套调度器同时写同一把元数据 key。他们先提高免费区的百分比，再对付费区重复同样的过程。
-
-这套发布方式本身就在重申规划器的哲学：增量路径默认不被信任，直到有人和全量路径并排跑过、并且按 key 对过字节。
+Replay is safe because of the exact same "useful property" of full builds from Section 1: the source of truth is current database state, and events mainly narrow the scope of work rather than acting as patches that must be applied in order. When a message is replayed, the planner looks at the current database again; it may merge, escalate, downgrade to a purge, or skip outright, rather than treating a stale event as an instruction to rewrite an old value.
 
 ---
 
-## 6. 官方数字该怎么读，以及全量构建为什么还在
+## 5. How to Prove Targeted Output Equals Full Output
 
-下面这些数字全部来自 Fattouche 的 2026-11-02 文章，是 Cloudflare 自己的测量。我没有复现它们，也不把它们写成对单个区的延迟承诺——作者自己也写了，这些数字混合了每一种构建类型和每一种客户方案。
+Smaller builds only matter if they produce the exact same DNS data. The team added equivalence tests for the nameserver, wildcard, and apex paths: each test runs both a full build and a targeted build against the same database state, freezes time-dependent values, and compares every Quicksilver key owned by the targeted plan byte-for-byte. Planner and scheduler tests cover classification, same-name zones, merging, purges, and escalation. During rollout, they even ran a full build alongside every targeted build and compared the outputs. That was expensive by design—reading the entire zone every time—so it stayed on only until mirror comparison gave them the same confidence.
 
-在 24 小时里，86.81% 的构建是 Resources only，2.54% 是 Resources and metadata，2.30% 是 Apex and metadata，1.30% 是 purge。加起来，92.95% 的构建避免了重建整个区；全量构建是剩下的 7.04%。两种元数据构建以前都是全量，即使对大区也是如此，它们合计 4.84%；再加上仍然全量的 7.04%，是 11.88%，所以全量构建大约减少了 40%。次数上的份额还低估了省下的工作量，因为被挪走的那些里包括最大的区。留下来的全量构建平均只要 0.35 秒，因为仍然触发它们的事件——比如一个区第一次被发布——大多落在记录很少的新区上。
+Tests cannot anticipate every customer configuration, so every release also passes through a mirror Zone Builder. It consumes the production Kafka stream and reads production database state, but writes to a separate Quicksilver cluster serving zero customer traffic. A comparator samples 20% of zones, hunting for missing keys, extra keys, and mismatched values. The two environments do not always build the same zone at the exact same moment, so a transient mismatch is not automatically a regression. What they look for are new classes of differences that persist after both sides have caught up.
 
-作为对照，2022 年他们写过：当时还不能完全去掉全量构建，全量大约占 DNS 构建总数的 13%，对应那些必须了解整个区内容的 DNS 设置变更。2026 年的 7.04% 和当年的 13% 不是同一份 24 小时样本里的前后对比，不宜直接相减；上面那句「大约减少 40%」依据的是 2026 年这 24 小时里「以前会走全量的两类元数据构建 + 仍然全量的构建」和「现在仍然全量的构建」之间的关系。
+To track this, they built the DNS Mirror Dashboard to categorize discrepancies and keep examples for investigation. The post notes that it runs on Cloudflare's developer platform: a Worker ingests results, Durable Objects store state, and Cloudflare Access protects it. The text describes the screenshot as showing a 0.31% difference rate across 234,313 matched zones, where the difference rate is the share of zones on which production and mirror disagree on at least one key at the moment of comparison. Most of those are timing gaps that clear once both pipelines catch up, so the team watches two signals: the difference rate staying low, and no new kinds of differences showing up.
 
-以前，一次很长的全量构建会拖住它所在分区的已提交位移。这类构建变少之后，他们现在可以按事件到达的速率消费 Kafka，而不再落后、再以最高约每秒 1,550 条消息的突发追赶。文章里两张图的描述是：生产速率大致保持在每秒 600 到 800 条；改动前消费在大约 300 到 1,550 之间摆动，改动后消费跟着生产走，大约也是每秒 600 到 800 条。
+Once mirror results stayed healthy, they rolled out the unified scheduler incrementally by hashing the zone name rather than the zone ID. Hashing by name ensures that all zones sharing a domain land on the same scheduler, preventing two schedulers from concurrently writing the same metadata key. They ramped up the percentage on free zones first, then repeated the process for paid zones.
 
-构建完成延迟是从一条 DNS 记录或区域设置变更，到 Zone Builder 写完 Quicksilver 的时间。生产环境跑旧调度器，镜像在同一组事件、同一段 24 小时上跑统一调度器，两边消费同一份 Kafka、读同一份数据库、向 Quicksilver 写入等价的数据。作者把它称作一次受控的并排比较。这段时间里有很大一部分是前面说的重建间隔，而不是构建本身的计算。典型延迟几乎没变，因为大多数构建本来就已经很小；差别在尾巴上：最大的 p99 尖峰从 14.6 分钟降到 1.21 分钟，约 12 倍。
-
-定向构建也让他们远不那么频繁地装入完整的大区。部署主动使用的工作集内存，平均从 49 GiB 降到 7 GiB，降幅 86%；峰值从 79 GiB 降到 12 GiB，降幅 85%。标题里的「cut memory use by 85%」指的就是峰值这一档。
-
-这些是新调度器的直接结果，也让他们能回头看两条一直为韧性准备的等待。第一条是重建间隔：构建更便宜、完整读入一个区的次数少得多之后，他们可以在大多数方案上安全地缩短它。第二条是 DNS Kafka Aggregator 为了等数据库副本赶上而扣住每条事件的时间：一旦数据库开始拒绝从已经落后的副本读取，这段缓冲也可以更短。两者合在一起，把中位构建完成延迟大约减半，从约 7.7 秒降到约 3.3 秒。图上的第一级下降来自 Aggregator 的改动，中位大约从 7.7 秒落到 6.4 秒；随后带着更短重建间隔的 Zone Builder 发布被一条红带标出，因为是逐步铺开的，延迟又分两步落到约 3.3 秒。同一张图上，p90 大约从 10 秒降到 7.4 秒，p99 看起来停在大约 27 秒附近。
-
-作者特意提醒：后两个百分位没有看起来那么精确。当时的直方图桶在 1、5、10 和 30 秒，落在两个桶壁之间的百分位会被当成延迟在这个区间里均匀分布来估算。大多数延迟其实靠近区间底部，所以这些估计偏高：p99 读起来接近 30 秒，p90 高于 7 秒。不依赖分桶的精确平均值确认了「减半」这件事。他们后来换成了会自动选择细粒度桶的原生直方图：中位大约 3.4 秒，p90 大约 5.5 秒，p99 大多在 10 到 14 秒之间，另一处汇总写成大约 12 秒。
-
-2022 年他们计划彻底消灭全量构建。2026 年的结论是：这既不现实，也没有用。一个区第一次被发布，需要写下每一条记录；一次可能影响区里任何地方的变更，需要检查每一条记录；一条没说清楚改了什么的事件，仍然走全量，因为规划器从不把不确定性翻译成更少的工作；对小区来说，全量构建也很便宜。他们会继续把更多事件挪到定向构建上，但最大的收益已经落下来了：从前会重建最大那些区的事件不再这么做，留下来的全量构建大多由第一次发布这类事件触发，落在又新又小的区上。
+The rollout process itself restates the planner's philosophy: the incremental path is untrusted by default until it has run side-by-side with the full path and matched byte-for-byte on every key.
 
 ---
 
-## 7. 我的看法
+## 6. How to Read the Official Numbers, and Why Full Builds Remain
 
-1. **真正难的不是「增量」，而是「证明少做仍然正确」。** 编译器的增量编译、构建系统的缓存、物化视图的增量维护，和这篇里的规划器是同一种形状：先算一份保守的失效集合；证明不了这份集合完整，就退回全量重算。Bazel 一类系统里，未声明的输入会让增量结果静默错误；Cloudflare 把同一风险写成一条可执行的验收标准——定向输出必须和全量输出字节级一致，否则不要走捷径。策划这件事花掉的时间，远多于后来少读的那些记录。
+Every number below comes from Fattouche's 2026-11-02 post and reflects Cloudflare's own measurements. I have not reproduced them, nor should they be read as a latency guarantee for any individual zone—as the author notes, these figures blend every build type and every customer plan.
 
-2. **「只做加法的合并」是「不确定就全量」的对偶。** 规划器拒绝把不确定性翻译成更少的工作；调度器拒绝在合并时丢掉任何一项已证明必要的工作，只有 purge 可以覆盖重建，因为它代表一种更强的期望状态。工作集合按并集变大，ack 集合按并集挂住，两边都没有「取巧的减法」。这很像把每个区上的脏名字做成集合，合并就是集合并。2022 年设想过先攒批次再开建；统一调度器选择了另一条路：不为凑批而等待，只在已经排队时合并。对延迟敏感、又必须避免重复全量的管道，这比定时 batch 更老实。
+Over a 24-hour period, 86.81% of builds were Resources only, 2.54% were Resources and metadata, 2.30% were Apex and metadata, and 1.30% were purges. Taken together, 92.95% of builds avoided rebuilding the entire zone, leaving full builds at 7.04%. Both metadata build types used to be full builds even on large zones, totaling 4.84%; combined with the remaining 7.04%, that is 11.88%, meaning full builds dropped by roughly 40%. Share of build count understates the work saved, because the eliminated builds included the largest zones. The full builds that remain average only 0.35 seconds, because the events that still trigger them—such as publishing a zone for the first time—mostly land on new zones with very few records.
 
-3. **Soft commit 是消费者一侧的「至少一次」，而重放能成立，是因为事件不是补丁。** Kafka 的 committed offset 必须是一个完成前缀，不能因为后面的消息先做完就跳过中间的洞，就像不能确认 TCP 流中间的一段而把前面的空洞留着。重启时用重复劳动换不丢变更，是至少一次投递的老取舍。它能用在 DNS 构建上，关键前提是：构建从当前数据库重算，而不是把事件内容当作要应用到边缘的增量补丁。事件负责缩小范围，数据库负责给出答案。如果有人把这套低水位照搬到「按消息内容做非幂等写入」的消费者上，重放就会变成重复副作用，而不再只是重复劳动。
+For context, in 2022 they wrote that full builds could not yet be eliminated completely and accounted for roughly 13% of all DNS builds, driven by DNS setting changes that required whole-zone visibility. The 7.04% from 2026 and the 13% from 2022 are not before-and-after measurements from the same 24-hour sample, so you should not just subtract one from the other; the "roughly 40% reduction" above compares "the two formerly full metadata build types + still-full builds" against "still-full builds" within that 2026 24-hour window.
 
-4. **它仍可能出错的地方，文章自己已经点名了。** 分类若漏掉某项设置会影响区里其他名字，定向构建就会少写或写错 key，这正是等价测试和镜像比较要防的事。同名区共享的元数据 key 是一个天然的写冲突点，所以他们按名字而不是区 ID 做哈希灰度，让共享一名的区落在同一套调度器上。事件可能先于副本可见，所以 Aggregator 要延迟，落后的副本要被拒绝读取。超过记录数阈值就不再升级到全量，是一个被明确承认的缺口：正确性依赖排队事件点出所有受影响的名字，以及 zone hold 降低同名多区的风险，残余情况要靠手工重建个别名字。只更新时间戳的事件仍然走全量，说明生产者一侧的可观测性不完整，会直接泄漏成浪费掉的工作。连百分位数字怎么被直方图桶抬高，作者都写进了正文——读官方延迟时，应当连同这段一起读。
+Previously, a long full build would pin its partition's committed offset. With far fewer of those builds, Kafka consumption now keeps pace with event arrival instead of falling behind and catching up in bursts peaking around 1,550 messages per second. As described in the post's two charts, production stays roughly between 600 and 800 messages per second; before the change, consumption swung between roughly 300 and 1,550, whereas afterward it tracks production at roughly 600 to 800 messages per second.
 
-5. **可迁移的不是「五种 DNS 构建」，而是那组分家的职责。** 规划器回答「必须做什么」，调度器回答「何时可以跑、如何合并」，Kafka 消息列表回答「什么时候能确认」；事件时做一次保守规划，执行前再对新鲜快照规划一次；分类默认失败则升级，并用字节级比较做持续集成；用镜像消费者在生产流量上验证增量路径，再用名字哈希保证共享状态不会被两套调度器同时写。这些对别的「从控制面投影到边缘」的管道都用得上：配置下发、证书分发、规则编译、搜索索引的部分更新。DNS 只是让错误代价足够高，因而把「证明」写成了第一公民。
+Build completion delay measures the time from a DNS record or zone setting change until Zone Builder finishes writing to Quicksilver. In what the author calls a controlled side-by-side comparison over the same 24 hours and the same event stream, production ran the old scheduler while the mirror ran the unified scheduler—both consuming the same Kafka stream, reading the same database, and writing equivalent data to Quicksilver. A large slice of that delay is the rebuild interval mentioned earlier rather than build computation itself. Typical latency barely budged because most builds were already small; the difference showed up in the tail, where the largest p99 spike fell from 14.6 minutes to 1.21 minutes—roughly a 12x reduction.
 
-6. **放弃「消灭全量构建」，是这篇比 2022 年更成熟的地方。** 第一次发布、可能影响任意记录的变更、说不清楚的事件，本来就应当读完整份区；小区上这么做也很便宜。增量系统常见的幻觉是把全量当成耻辱，于是在无法证明安全时仍然坚持走捷径。Cloudflare 选择把大区从全量路径上拿下来，同时承认全量是一种仍然便宜、仍然必要的工具。标题里的 85% 和「减半」都应该当作官方自测来引用；对设计更有用的，是那句不带倍数的原则：规划器从不把不确定性翻译成更少的工作。
+Targeted builds also mean far fewer full loads of massive zones. Active working-set memory across the deployment dropped from an average of 49 GiB to 7 GiB (an 86% reduction), and peak memory dropped from 79 GiB to 12 GiB (an 85% reduction). The headline's "cut memory use by 85%" refers to that peak figure.
+
+Those were the direct results of the new scheduler, and they let the team revisit two resilience-motivated delays. The first was the rebuild interval: with builds much cheaper and full zone reads far rarer, they could safely shorten it on most plans. The second was how long DNS Kafka Aggregator held each event waiting for database replicas to catch up: once the database began rejecting reads from lagging replicas, that buffer could shrink as well. Together, they roughly halved median build completion delay, from about 7.7 seconds to about 3.3 seconds. The first step down on the chart comes from the Aggregator change, moving the median from about 7.7 seconds to 6.4 seconds; a red band then marks the rollout of Zone Builder with shorter rebuild intervals, and because it rolled out gradually, latency drops in two more steps to about 3.3 seconds. On that same chart, p90 fell from about 10 seconds to 7.4 seconds, while p99 appeared stuck around 27 seconds.
+
+The author adds an explicit caveat: those upper percentiles are not as accurate as they look. The histogram buckets at the time sat at 1, 5, 10, and 30 seconds, so any percentile falling between bucket boundaries was interpolated assuming latencies were distributed uniformly across the bucket. Most latencies actually clustered near the bottom of the bucket, skewing estimates upward: p99 read close to 30 seconds, and p90 read above 7 seconds. The exact unbucketed mean confirmed the halving. They later switched to native histograms that automatically choose fine-grained buckets: median sat around 3.4 seconds, p90 around 5.5 seconds, and p99 mostly between 10 and 14 seconds (summarized elsewhere in the post as about 12 seconds).
+
+Back in 2022, their plan was to eliminate full builds entirely. The 2026 conclusion is that doing so is neither realistic nor useful. Publishing a zone for the first time requires writing every record; a change that can affect records anywhere requires checking every record; an event that does not clearly specify what changed still triggers a full build because the planner never turns uncertainty into less work; and for small zones, full builds are cheap anyway. They will continue moving more events onto targeted builds, yet the biggest gains are already in: events that used to rebuild the largest zones no longer do, and the remaining full builds are mostly triggered by first-time publishes on new, small zones.
 
 ---
 
-## 参考
+## 7. My Take
 
-- [How we halved DNS build delay and cut memory use by 85%（Alex Fattouche，2026-11-02）](https://blog.cloudflare.com/dns-targeted-zone-builds/)
-- [How we improved DNS record build speed by more than 4,000x（Alex Fattouche，2022-05-25）](https://blog.cloudflare.com/dns-build-improvement/)
-- [Secondary DNS - Deep Dive（Alex Fattouche，2020-09-15，其中的 soft committing）](https://blog.cloudflare.com/secondary-dns-deep-dive/)
-- [Introducing Quicksilver: Configuration Distribution at Internet Scale（Geoffrey Plouviez，2020-03-30）](https://blog.cloudflare.com/introducing-quicksilver-configuration-distribution-at-internet-scale/)
+1. **The hard part is never "incremental"—it is proving that doing less is still right.** Incremental compilation, build caches, materialized view maintenance, and this planner all share the same shape: compute a conservative invalidation set, and if you cannot prove that set is complete, fall back to a full recomputation. In systems like Bazel, an undeclared input silently corrupts incremental results; Cloudflare turned that exact risk into an executable acceptance bar—targeted output must be byte-identical to full output, or you do not take the shortcut. Designing that proof costs far more engineering effort than skipping the extra reads afterward.
+
+2. **Additive merging is the dual of "when in doubt, go full."** The planner refuses to turn uncertainty into less work; the scheduler refuses to drop any proven-necessary work when coalescing, with only a purge allowed to override rebuilds because it represents a stronger desired state. The work set grows by union, the ack set stays attached by union, and neither side permits clever subtraction. Think of dirty names per zone as a set where merging is just set union. In 2022 they considered batching events before building; the unified scheduler took a cleaner path—never wait just to form a batch, and merge only when work is already queued. For a latency-sensitive pipeline that also has to avoid redundant full builds, that is far more honest than timed batching.
+
+3. **Soft commit is consumer-side at-least-once delivery, and replay only works because events are not patches.** A Kafka committed offset must remain a completed prefix—you cannot jump over an unfinished hole just because later messages finished first, any more than you can acknowledge a later segment of a TCP stream while leaving an earlier gap unreceived. Trading duplicate work on restart to avoid dropping updates is the classic at-least-once bargain. What makes it work for DNS builds is the crucial premise that builds recompute from current database state rather than applying event payloads as incremental patches to the edge. Events narrow the scope; the database supplies the truth. Copy this low-water-mark pattern onto a consumer that performs non-idempotent writes straight from message payloads, and replay turns from duplicate work into duplicate side effects.
+
+4. **The post is candid about where things can still go wrong.** If classification misses that a setting can affect other names in a zone, a targeted build will under-write or mis-write keys—which is exactly what equivalence tests and mirror comparisons exist to catch. The shared metadata key across same-name zones is a natural write-conflict point, which is why rollout hashes by zone name rather than zone ID so same-name zones stay on one scheduler. Events can outrun replica visibility, requiring both Aggregator delay and lagging-replica read rejection. Refusing to escalate to a full build above a record-count threshold is an acknowledged gap: correctness relies on queued events naming every affected resource and on zone hold reducing same-name zone exposure, with manual per-name rebuilds covering the residue. Timestamp-only updates still going full show how incomplete producer observability leaks directly into wasted work. The author even explains in the body how coarse histogram buckets inflated percentile readings—anyone citing the official latency numbers should read that caveat alongside them.
+
+5. **What transfers elsewhere is not the "five DNS build types," but the separation of responsibilities.** The planner answers _what must be built_, the scheduler answers _when it may run and how to merge_, and the Kafka message list answers _when it may be acknowledged_. Plan conservatively when events arrive, then replan against a fresh snapshot right before execution; default classification failures to escalation, enforce byte-level equivalence in CI, validate the incremental path with a mirror consumer on production traffic, and hash by shared-state key during rollout so two schedulers never race on the same metadata. Every piece of that applies to any control-plane-to-edge projection pipeline—config distribution, certificate rollout, rule compilation, or partial search index updates. DNS simply raises the cost of being wrong high enough to make "proof" a first-class citizen.
+
+6. **Giving up on "eliminating full builds" is where the 2026 post is more mature than 2022.** First publishes, changes that can affect arbitrary records, and underspecified events _should_ read the whole zone, and doing so on small zones is cheap. A common trap in incremental systems is treating the full path as a failure mode and taking shortcuts even when safety cannot be proven. Cloudflare pulled the largest zones off the full-build path while acknowledging that full builds remain a cheap, necessary tool. Treat the headline "85%" and "halved" as Cloudflare's own measurements; the far more portable design takeaway is the unquantified principle behind them: the planner never turns uncertainty into less work.
+
+---
+
+## References
+
+- [How we halved DNS build delay and cut memory use by 85% (Alex Fattouche, 2026-11-02)](https://blog.cloudflare.com/dns-targeted-zone-builds/)
+- [How we improved DNS record build speed by more than 4,000x (Alex Fattouche, 2022-05-25)](https://blog.cloudflare.com/dns-build-improvement/)
+- [Secondary DNS - Deep Dive (Alex Fattouche, 2020-09-15, on soft committing)](https://blog.cloudflare.com/secondary-dns-deep-dive/)
+- [Introducing Quicksilver: Configuration Distribution at Internet Scale (Geoffrey Plouviez, 2020-03-30)](https://blog.cloudflare.com/introducing-quicksilver-configuration-distribution-at-internet-scale/)

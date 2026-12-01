@@ -4,9 +4,15 @@ import { usePathname } from "next/navigation";
 
 import { LineNav, type LineNavItem } from "@/components/line-nav";
 
-export function PostLineNav({ items }: { items: LineNavItem[] }) {
+export function PostLineNav({
+  items,
+  basePath = "/blog",
+}: {
+  items: LineNavItem[];
+  basePath?: string;
+}) {
   const pathname = usePathname();
-  const onPost = pathname.startsWith("/blog/") && pathname !== "/blog";
+  const onPost = pathname.startsWith(`${basePath}/`) && pathname !== basePath;
 
   if (!onPost) {
     return null;

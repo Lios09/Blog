@@ -1,6 +1,6 @@
 ---
-title: "Parcel 3：独立 Rust 二进制的设计取舍"
-description: "Parcel 3 把核心改成独立 Rust 二进制，冷构建更快、内存更低，也丢掉了 Node 插件生态和 scope hoisting；中型应用上约快 14 倍，不是官方的 100 倍。"
+title: "Parcel 3: Design Trade-Offs of a Standalone Rust Binary"
+description: "Parcel 3 rewrites its core as a standalone Rust binary for faster cold builds and lower memory, trading away the Node plugin ecosystem and scope hoisting—about 14x faster on a mid-sized app, not the headline 100x."
 date: "2026-11-09"
 author: "Lios09"
 tags:
@@ -15,115 +15,115 @@ published: true
 featured: false
 ---
 
-## 1. 「最多快 100 倍」先看它在测什么
+## 1. What "Up to 100x Faster" Actually Measures
 
-[Parcel 3 alpha 公告](https://v3.parceljs.org/blog/v3-alpha/)写于 2026-11-04。第一段就把范围划清楚了：
+The [Parcel 3 alpha announcement](https://v3.parceljs.org/blog/v3-alpha/) was published on 2026-11-04. Its opening paragraph sets the scope clearly:
 
 > Today we're releasing the first alpha of Parcel 3, a ground up rewrite of Parcel in Rust. It is up to 100x faster than v2, and supports native plugins written in Rust, Go, Swift, or C, as well as a custom runtime for JavaScript and TypeScript plugins.
 
-稍后又补了一句更具体的口径：「up to 100x faster builds using the same underlying compilers as v2, only changing the core。」也就是说，他们没有换掉 v2 里已经用 Rust 重写过的那些编译器（基于 SWC 的 JavaScript 编译器、Lightning CSS，以及后来的 HTML / SVG transformer），只换了核心。
+Further down, it sharpens the claim: "up to 100x faster builds using the same underlying compilers as v2, only changing the core." In other words, the team did not swap out the compilers that had already been rewritten in Rust in v2 (the SWC-based JavaScript compiler, Lightning CSS, and later the HTML and SVG transformers)—only the core changed.
 
-公告里的对比图测的是 React Spectrum 这个大型 TypeScript monorepo 的**冷开发构建**，并写了三个入口的规模：Storybook 约 100 个入口，带 JS macros，自定义插件为 Parcel 3 移植到了 Rust；文档站约 340 页，用了 React Server Components、MDX、Tailwind 和自定义插件；library build 约 160 个包，输出超过 14,000 个文件。图里的柱状数值只出现在图片里，本文没有从截图里估读毫秒数。能引用的只有上面这些文字，以及「up to 100x」本身——这是上限描述，不是对任意项目、任意构建模式的承诺。
+The benchmark chart in the announcement measures **cold development builds** of React Spectrum, a large TypeScript monorepo, and reports the scale of three entry points: Storybook with ~100 entries, JS macros, and custom plugins ported to Rust for Parcel 3; a docs site with ~340 pages using React Server Components, MDX, Tailwind, and custom plugins; and a library build spanning ~160 packages and outputting more than 14,000 files. The bar values appear only inside the image, and this post does not eyeball milliseconds off a screenshot. All that can be cited directly is the text above and the phrase "up to 100x" itself—an upper bound, not a blanket guarantee for every project or build mode.
 
-安装方式公告和[迁移指南](https://v3.parceljs.org/migration/parcel-2/)说的是同一套：日常可以把依赖换成 `parcel@next`（本文写作时指向 `3.0.0-alpha.2`）；如果想和 Parcel 2 并排，就装 `@parcel/parcel3`，用 `parcel3` 命令，并给一个不同的 `--dist-dir`。
+Both the announcement and the [migration guide](https://v3.parceljs.org/migration/parcel-2/) describe the same installation paths: for regular upgrades, point your dependency at `parcel@next` (resolving to `3.0.0-alpha.2` at the time of writing); to run side-by-side with Parcel 2, install `@parcel/parcel3`, invoke the `parcel3` command, and pass a separate `--dist-dir`.
 
-## 2. Parcel 2：Node 核心，Rust 编译器
+## 2. Parcel 2: Node Core, Rust Compilers
 
-公告把 v2 的瓶颈写得很具体。v2 已经把 JavaScript 编译器（基于 SWC）、Lightning CSS、HTML / SVG transformer 和 optimizer 陆续改成了 Rust，但**核心仍是 JavaScript**：
+The announcement is quite specific about v2's bottlenecks. Parcel 2 had already moved its JavaScript compiler (SWC-based), Lightning CSS, and HTML / SVG transformers and optimizers into Rust, yet **the core remained in JavaScript**:
 
 > This limited our maximum possible performance due to lack of shared memory between threads, high memory usage, garbage collection, and the cost of serializing values between workers and languages.
 
-这四件事——线程之间不能共享内存、内存占用高、垃圾回收、worker 与跨语言边界上的序列化——是官方对自己为什么要重写核心的解释，不是我事后推测。
+Those four factors—no shared memory across threads, high memory consumption, garbage collection, and serialization across workers and language boundaries—are the team's own explanation for rewriting the core, not post-hoc speculation on my part.
 
-我把它理解成一张分层图。最外层是一个 Node 进程：JavaScript 核心负责编排构建、加载配置、跑插件管线。Parcel 2 把几乎每一种能力都拆成独立的 npm 插件包，模块化很好，但公告自己也说，代价是「hundreds of dependencies that you needed to upgrade and maintain」。再往下是 worker 进程池：变换会被派到其他进程里做，进程之间不能直接共享对象，数据要先序列化再传过去。最底层才是已经用 Rust 重写的编译器；JavaScript 核心调用它们时，还要再跨一次语言边界。公告把「workers」和「languages」并列写进序列化成本，指的就是这两道缝。
+I picture it as a layered stack. At the top sits a Node process: the JavaScript core orchestrates the build, loads config, and drives the plugin pipeline. Parcel 2 broke almost every capability out into its own npm plugin package—great for modularity, though as the announcement notes, it came at the cost of "hundreds of dependencies that you needed to upgrade and maintain." Beneath that sits a worker process pool: transformations are dispatched to other processes that cannot share objects directly, so data has to be serialized across the boundary. At the very bottom sit the Rust-rewritten compilers, meaning the JavaScript core crosses a second language boundary whenever it calls into them. Listing "workers" and "languages" side by side under serialization cost refers directly to these two seams.
 
-这能解释为什么 v2 后来会「heavily invested in disk caching and incremental builds」。底层如果慢，把变换结果记到磁盘、下次尽可能复用，是很划算的；但记账、失效追踪本身也有开销，还会引入一批过期缓存的 bug。核心一旦变快，这套缓存哲学就不再是免费的加速器，而可能变成新的瓶颈。
+This also explains why v2 ended up "heavily invested in disk caching and incremental builds." When the underlying execution is slow, persisting transformation outputs to disk and reusing as much as possible pays off. But bookkeeping and invalidation tracking carry their own overhead and invite a steady stream of stale-cache bugs. Once the core itself becomes fast, that caching philosophy stops being a free accelerator and can turn into the next bottleneck.
 
-## 3. Parcel 3：整棵树变成一个原生进程
+## 3. Parcel 3: The Entire Pipeline as a Single Native Process
 
-v3 的对策写在同一段：
+Parcel 3's answer appears in the very same section:
 
 > Parcel v3 is an entirely self-contained Rust binary, with no dependency on Node at all. Everything from the CLI and dev server, to the transformers, bundler, optimizers, and everything in between is now fully native.
 
-一边是 Node 进程里的 JavaScript 核心去调度 Rust 编译器，一边是单一的原生二进制把整条管线都放进同一个地址空间。差异可以画成下面这样：
+On one side, a JavaScript core inside a Node process scheduling Rust compilers; on the other, a single native binary running the entire pipeline in one address space. The contrast looks like this:
 
-![Parcel 2 的 Node 进程（JS 核心、插件 API、Worker Farm）通过跨语言边界调用 Rust 编译器，对比 Parcel 3 的单一 Rust 二进制（内置 resolver、transformer、bundler、packager）](/posts/parcel3-bench/arch.svg)
+![Parcel 2's Node process (JS core, plugin API, Worker Farm) calling Rust compilers across a cross-language boundary, compared with Parcel 3's single Rust binary (built-in resolver, transformer, bundler, and packager)](/posts/parcel3-bench/arch.svg)
 
-「不依赖 Node」带来的直接后果，是线程可以共享内存、没有 JavaScript 核心的 GC、也不再为了派活给 worker 或跨语言调用而反复序列化。公告把收益写成「efficiently take full advantage of modern multi-core hardware」，并强调这是「only changing the core」、编译器底子没换。
+Dropping the Node dependency has immediate architectural consequences: threads can share memory, there is no JavaScript core GC, and there is no repeated serialization just to hand work to workers or cross a language boundary. The announcement frames the payoff as being able to "efficiently take full advantage of modern multi-core hardware," while emphasizing that this comes from "only changing the core" without replacing the underlying compilers.
 
-管线本身也被收进二进制里。公告说常见 Web 语言都是开箱即用的（HTML、CSS、JavaScript、TypeScript、SVG、图片转换与优化、RSS / Atom、web manifest 等），并且「Newly added is native support for Tailwind (without PostCSS), React Compiler, MDX, SVG → JSX, and glob imports。」这些是能力清单，不是「默认全开」：[React 文档](https://v3.parceljs.org/recipes/react/)里 React Compiler 要在 `.parcelrc` 里给 `@parcel/transformer-js` 设 `reactCompiler: true` 才会启用；Tailwind 也要显式加上 `@parcel/transformer-tailwind`。MDX 则是[开箱即用](https://v3.parceljs.org/languages/mdx/)。[迁移指南](https://v3.parceljs.org/migration/parcel-2/)还写明：packager 和 runtime 不再是单独的插件类型，「packaging is now handled by Parcel itself」。
+The pipeline itself is folded into the binary as well. According to the announcement, common web languages work out of the box (HTML, CSS, JavaScript, TypeScript, SVG, image conversion and optimization, RSS / Atom, web manifests, etc.), and: "Newly added is native support for Tailwind (without PostCSS), React Compiler, MDX, SVG → JSX, and glob imports." That is a capability list, not "enabled by default": per the [React docs](https://v3.parceljs.org/recipes/react/), React Compiler requires setting `reactCompiler: true` on `@parcel/transformer-js` in `.parcelrc`; Tailwind likewise requires explicitly adding `@parcel/transformer-tailwind`. MDX, on the other hand, works [out of the box](https://v3.parceljs.org/languages/mdx/). The [migration guide](https://v3.parceljs.org/migration/parcel-2/) also notes that packagers and runtimes are no longer separate plugin types—"packaging is now handled by Parcel itself."
 
-缓存策略跟着变了。公告的结论是：
+The caching strategy shifts accordingly. The announcement puts it this way:
 
 > Parcel 3 uses a significantly simpler architecture, optimizing for the fastest possible cold builds rather than paying for the overhead of caching. We still support incremental in-memory rebuilds, but don't need to write each transformation result to disk, or perfectly track all possible invalidations.
 
-[迁移指南](https://v3.parceljs.org/migration/parcel-2/)把这落实成一句操作说明：「Parcel 3 is fast enough that it no longer writes a cache to disk. You can delete the `.parcel-cache` directory」。CLI 上也删掉了 `--no-cache` 和 `--cache-dir`。所以第二次 `parcel3 build` 并不是「热构建」，它只是又一次冷构建；真正的增量发生在 `parcel3 serve` 的进程内重建。
+The [migration guide](https://v3.parceljs.org/migration/parcel-2/) turns this into concrete advice: "Parcel 3 is fast enough that it no longer writes a cache to disk. You can delete the `.parcel-cache` directory." The CLI also drops `--no-cache` and `--cache-dir`. Consequently, a second `parcel3 build` is not a "warm build"—it is simply another cold build. True incremental work happens in-memory during `parcel3 serve`.
 
-插件模型也拆成了两层。因为二进制本身不依赖 Node，JavaScript / TypeScript 插件和 macros 跑在嵌入的 QuickJS 里，「intentionally lacks things like network access」；需要极限性能时，官方建议写原生插件（Rust、Go、Swift，或任何支持 C ABI 的语言）。这并不是「再也不能写 JS 插件」，而是：简单、不常跑的插件还可以用 JS，但执行环境和 Node 并不等价。配置则集中到 `.parcelrc`：公告说这样不只是好找，也避免了构建过程中反复在文件系统上搜 `.babelrc`、`.postcssrc` 这类文件。
+The plugin model is split into two tiers. Because the binary has no dependency on Node, JavaScript / TypeScript plugins and macros execute inside an embedded QuickJS runtime that "intentionally lacks things like network access." When peak performance matters, the team recommends writing native plugins (in Rust, Go, Swift, or any language with a C ABI). That does not mean you can no longer write JS plugins—lightweight, infrequently invoked plugins can still be written in JS—only that the execution environment is not equivalent to Node. Configuration is consolidated into `.parcelrc`: the announcement notes this is not just easier to find, it also avoids repeatedly scanning the filesystem for files like `.babelrc` and `.postcssrc` during builds.
 
-分包和 tree-shaking 也有变化。公告写，在一个 450 页的站点上相对 v2「64% fewer HTTP requests per page」「10% less transferred bytes per page」，来自改进后的分包合并成本模型——本文没有复现这种页面级 HTTP 请求对比，只把它当作官方自己的数字。与此同时，JavaScript 的 scope hoisting 被去掉了，官方的理由是「reduces bug surface area while retaining most of the benefit of tree shaking, and enabling features like top-level await」。[迁移指南](https://v3.parceljs.org/migration/parcel-2/)写得更直白：「Parcel 3 no longer concatenates modules into a single scope ("scope hoisting"). Tree shaking is still supported, and unused exports are removed from your production builds。」
+Code splitting and tree shaking change too. The announcement reports "64% fewer HTTP requests per page" and "10% less transferred bytes per page" compared with v2 on a 450-page site, driven by an improved bundle-merging cost model—this post does not reproduce that page-level HTTP request comparison and treats it strictly as the team's own figure. At the same time, JavaScript scope hoisting has been removed, on the grounds that it "reduces bug surface area while retaining most of the benefit of tree shaking, and enabling features like top-level await." The [migration guide](https://v3.parceljs.org/migration/parcel-2/) states it even more plainly: "Parcel 3 no longer concatenates modules into a single scope ('scope hoisting'). Tree shaking is still supported, and unused exports are removed from your production builds."
 
-## 4. 这些取舍要付的账
+## 4. What Those Trade-Offs Cost
 
-独立二进制不是免费的升级。我看到的代价主要有三块。
+A standalone binary is not a free upgrade. I see three main areas where you pay for it.
 
-第一块是插件生态。Parcel 2 那套「每个能力一个 npm 包、在 Node 里随便 `require`」的模型，和「单一 Rust 进程加嵌入式 JS 运行时」没法无缝对接。迁移指南列了一批默认配置里不再包含的插件（Babel、PostCSS、Sass、Less 等），也删掉了自动安装依赖；JS 插件还失去了网络、定时器和 `child_process` 这类 API。现有的 Parcel 2 插件需要按新 API 改，复杂或热路径上的插件更适合写成原生插件。alpha 阶段公告自己列了还没做完的部分：compressor 插件、`.d.ts` 生成、自定义 bundler 插件、可编程的 JavaScript API，以及一些 known issues。如果你的项目深度绑在这些缺口上，现在还不是迁过去的时候。
+First is the plugin ecosystem. Parcel 2's model—"one npm package per capability, `require` whatever you want inside Node"—does not map cleanly onto "single Rust process plus embedded JS runtime." The migration guide lists several plugins removed from the default config (Babel, PostCSS, Sass, Less, etc.) and drops auto-installation of dependencies; JS plugins also lose APIs like networking, timers, and `child_process`. Existing Parcel 2 plugins have to be updated for the new API, and complex or hot-path plugins are better written natively. The announcement itself also lists alpha gaps: compressor plugins, `.d.ts` generation, custom bundler plugins, a programmatic JavaScript API, and several known issues. If your project depends heavily on any of those, now is not the time to migrate.
 
-第二块是产物形态。去掉 scope hoisting 之后，模块不再被拼进同一个作用域，tree-shaking 仍在，但「大多数收益」不等于「体积不变」。另外，[生产文档](https://v3.parceljs.org/features/production/)写明 Parcel 3 会在每个 HTML 页面或入口 bundle 里放一份 manifest，用稳定的 bundle id 去引用带内容哈希的文件名，以避免级联失效：更新一个异步页面时，不必让中间 bundle 的文件名跟着 cascade。这是用入口 HTML 的体积换缓存命中率，不是漏压缩。
+Second is bundle output. Without scope hoisting, modules are no longer concatenated into a single scope; tree shaking remains, but "most of the benefit" does not mean identical bundle size. In addition, the [production docs](https://v3.parceljs.org/features/production/) explain that Parcel 3 embeds a manifest in each HTML page or entry bundle, mapping stable bundle IDs to content-hashed filenames to avoid cascading cache invalidation: updating one async page won't force intermediate bundle filenames to cascade. That trades entry HTML size for cache hit rate rather than being an oversight in minification.
 
-第三块是成熟度。公告写「the Parcel 3 binary is less than 30 MB with zero npm dependencies」，并说这比 Parcel 2「total install size (including dependencies) was ~120 MB」小 4 倍。我在 Linux x64 上解出的 `@parcel/parcel3-linux-x64/parcel` 是约 36.2 MiB 的 ELF，用 gzip -6 压完约 14.5 MiB；未压缩文件比「不到 30 MB」略大，公告可能指发布体积或另一套压缩口径，我没有拆他们的 npm tarball 核对。alpha 本身也意味着行为还可能变。
+Third is maturity. The announcement states that "the Parcel 3 binary is less than 30 MB with zero npm dependencies," calling it 4x smaller than Parcel 2's "total install size (including dependencies) was ~120 MB." On Linux x64, the `@parcel/parcel3-linux-x64/parcel` ELF binary I extracted was roughly 36.2 MiB uncompressed, and about 14.5 MiB compressed with `gzip -6`. The uncompressed file is slightly above "less than 30 MB"—the announcement may be referring to the published package size or a different compression metric, though I did not unpack their npm tarball to verify. Being in alpha also means behavior is still subject to change.
 
-## 5. 中型应用上，这些取舍长什么样
+## 5. How Those Trade-Offs Look on a Mid-Sized App
 
-数字只用来对照上面这些设计选择，不是本文的主角。我用同一份 React 19 + TypeScript 的单页应用，对比了 `parcel@2.16.4`、`@parcel/parcel3@3.0.0-alpha.2` 和 `@rspack/core@2.3.1`：24 条懒加载路由，一共 390 个源文件。三套生产构建都开 minify、都关 source map，`browserslist` 统一为 `> 0.5%, last 2 versions, not dead`。每组 5 次取中位数；冷构建每次先清掉该工具的缓存目录。没有打开 React Compiler，也没有用 Tailwind 或 MDX，为的是三边编译同一份源码。
+Numbers here exist only to ground the design choices above; they are not the centerpiece of this post. I compared `parcel@2.16.4`, `@parcel/parcel3@3.0.0-alpha.2`, and `@rspack/core@2.3.1` on the same React 19 + TypeScript single-page app: 24 lazy-loaded routes and 390 source files in total. All three production builds had minification enabled, source maps disabled, and the same `browserslist` (`> 0.5%, last 2 versions, not dead`). Each metric is the median of 5 runs; for cold builds, the tool's cache directory was wiped before every run. React Compiler was left off, and neither Tailwind nor MDX was used, so all three tools compiled the exact same source.
 
-![同一份中型 React 应用上，Parcel 2、Rspack 与 Parcel 3 的生产冷构建时间和峰值内存](/posts/parcel3-bench/build-cost.svg)
+![Production cold build times and peak memory for Parcel 2, Rspack, and Parcel 3 on the same mid-sized React app](/posts/parcel3-bench/build-cost.svg)
 
-|            |  冷构建 | 峰值 RSS | JS gzip | 开发启动 | HMR（日志） |
-| ---------- | ------: | -------: | ------: | -------: | ----------: |
-| Parcel 2   | 1.595 s |  831 MiB |  137 KB |  1.218 s |       58 ms |
-| Rspack 2.3 | 0.325 s |  175 MiB |  123 KB |  0.242 s |       17 ms |
-| Parcel 3   | 0.112 s |  126 MiB |  185 KB |  0.102 s |      4.5 ms |
+|            | Cold Build | Peak RSS | JS gzip | Dev Startup | HMR (log) |
+| ---------- | ---------: | -------: | ------: | ----------: | --------: |
+| Parcel 2   |    1.595 s |  831 MiB |  137 KB |     1.218 s |     58 ms |
+| Rspack 2.3 |    0.325 s |  175 MiB |  123 KB |     0.242 s |     17 ms |
+| Parcel 3   |    0.112 s |  126 MiB |  185 KB |     0.102 s |    4.5 ms |
 
-冷构建上，Parcel 3 相对 Parcel 2 是 1.595 / 0.112 ≈ 14.2 倍，不是 100 倍；相对 Rspack 大约 2.9 倍。峰值内存从约 831 MiB 降到约 126 MiB，大约是 6.6 倍。开发服务器启动和改一个已纳入编译图的叶子文件后的重建，方向也一致。
+On cold builds, Parcel 3 beats Parcel 2 by 1.595 / 0.112 ≈ 14.2x—not 100x—and beats Rspack by roughly 2.9x. Peak memory drops from ~831 MiB to ~126 MiB, about a 6.6x reduction. Dev server startup and rebuild time after editing a leaf file already in the module graph move in the same direction.
 
-为什么远不到 100 倍，我认为有三件可以核对、不必发明的原因。
+As for why the speedup is nowhere near 100x, there are three verifiable reasons that require no guesswork.
 
-1. **官方测的不是这种项目。** 他们写的是 React Spectrum 的冷*开发*构建：上百个 Storybook 入口、340 页带 RSC / MDX / Tailwind 的文档站、160 个包输出一万四千个文件，而且还带「移植到 Rust 的自定义插件」。这里是 390 个模块的单一 SPA、生产模式、没有自定义插件、没有 MDX / Tailwind / macros。规模差一个数量级以上，100× 这种上限出现在更大、插件更重的图上并不奇怪。
-2. **官方比的是「只换核心、编译器相同」。** 这句话同样适用于我们：三边的 JS 压缩 / 转译底子都是 SWC 家族（Parcel 2 / 3 用 SWC 压缩 JS，Rspack 2.3 还换成了 [SWC Next 解析器](https://rspack.rs/blog/announcing-2-3)）。核心换成 Rust 之后，剩下的时间会越来越接近「读盘 + 跑 SWC + 写盘」的下限。这份应用上 Parcel 2 本身只要 1.6 秒，再快 100 倍意味着 16 毫秒——只够付进程启动和扫一遍 390 个文件。Parcel 3 落到 112 毫秒，已经开始撞上这类固定成本。
-3. **「up to」是上限。** 公告没有说中型 SPA 的生产构建也会看到 100 倍。把 14.2 写成「没达到承诺」并不准确；把它写成「在这份项目、这种模式下测到的倍数」才准确。
+1. **The announcement benchmarked a very different project.** They tested cold _development_ builds of React Spectrum: ~100 Storybook entries, a 340-page docs site using RSC / MDX / Tailwind, and 160 packages emitting over 14,000 files, along with "custom plugins ported to Rust." Here we have a single 390-module SPA in production mode, with no custom plugins, no MDX, no Tailwind, and no macros. That is more than an order of magnitude smaller; seeing a 100× ceiling on a much larger, plugin-heavy graph is not surprising.
+2. **The comparison is "only changing the core, same underlying compilers."** That applies here too: all three bundlers rely on the SWC family for JS transpilation and minification (Parcel 2 and 3 minify JS with SWC, and Rspack 2.3 also switched to the [SWC Next parser](https://rspack.rs/blog/announcing-2-3)). Once the core moves to Rust, the remaining time converges toward the floor of "read disk + run SWC + write disk." Parcel 2 already builds this app in 1.6 seconds; 100x faster would mean 16 milliseconds—barely enough to start a process and scan 390 files. At 112 ms, Parcel 3 is already bumping into fixed costs like these.
+3. **"Up to" is a ceiling.** The announcement never claimed a mid-sized SPA's production build would hit 100x. Framing 14.2x as "falling short of the promise" is inaccurate; framing it as "the speedup measured on this project in this mode" is accurate.
 
-GNU time 记录的冷构建 CPU 占用，三家都明显大于 100%（Parcel 3 约 299%–318%，Parcel 2 约 282%–334%，Rspack 约 183%–194%）。也就是说并不是「只有 Rust 核心才会并行」；这份应用也远没有把 8 核吃满。墙钟上的 14 倍，更多来自单次工作更便宜（没有 JS 核心、没有跨 worker 序列化、也没有磁盘缓存记账），而不是并行度突然高了一个数量级。这和公告对自己瓶颈的解释是同一方向，但我没有单独拆出「序列化到底占了多少毫秒」，所以只把它当作定性解释。
+GNU time recorded cold-build CPU utilization well above 100% for all three tools (~299%–318% for Parcel 3, ~282%–334% for Parcel 2, ~183%–194% for Rspack). In other words, it is not that "only a Rust core can parallelize," and this app comes nowhere close to saturating 8 cores anyway. The 14x wall-clock gain comes more from doing less work per unit (no JS core, no cross-worker serialization, no disk-cache bookkeeping) than from an order-of-magnitude jump in parallelism. That aligns with the announcement's own bottleneck analysis, though I did not profile how many milliseconds went specifically to serialization, so I treat this as a qualitative explanation only.
 
-缓存哲学也能在第二次 `build` 里看到。Parcel 2 的磁盘缓存把生产构建从 1.595 s 收到 0.568 s；Rspack 在 production 默认不写持久缓存（[文档](https://rspack.rs/config/cache)写明 development 默认内存缓存、production 默认 `false`），显式打开 `cache: { type: "persistent" }` 之后，第二次构建是 0.137 s。Parcel 3 的「热」中位数是 0.124 s，甚至略慢于冷构建的 0.112 s——按文档它根本不写 `.parcel-cache`，两次都是完整构建，0.01 s 的差别落在 5 次样本的噪声里。如果生产流水线每次都是干净的 CI runner，针对冷构建优化、不再维护磁盘缓存，直接对上使用方式；如果是本机反复跑 `build`，磁盘缓存仍然有用，只是在这份中型应用上，它们追不上 Parcel 3 重跑一次冷构建的速度。
+The caching philosophy shows up clearly on a second `build`. Parcel 2's disk cache trims the production build from 1.595 s down to 0.568 s. Rspack does not write a persistent cache in production by default (the [docs](https://rspack.rs/config/cache) state memory caching is default in development and `false` in production); enabling `cache: { type: "persistent" }` brings the second build down to 0.137 s. Parcel 3's "warm" median is 0.124 s, actually slightly slower than its 0.112 s cold build—as documented, it never writes `.parcel-cache`, so both runs are full builds and the 0.01 s gap is just 5-run noise. If your production pipeline always runs on fresh CI runners, optimizing for cold builds and dropping disk caches matches the workload directly; if you run `build` repeatedly on a local machine, disk caches still help, though on this mid-sized app they still cannot beat a fresh Parcel 3 cold build.
 
-体积是另一张成绩单。Parcel 3 的 JS raw 比 Parcel 2 大约重 29%（514,447 → 664,885 字节），gzip 后大约重 36%（136,665 → 185,427 字节）。这和官方去掉 scope hoisting 的行为变化相对应，但本次没有做逐模块对比来证明体积差全部来自这件事，所以只能说到这一步。Rspack 仍走 webpack 那一套 module concatenation / splitChunks，JS gzip 是三家里最小的。Parcel 3 的入口 HTML 从 300 字节量级变成了约 2.5 KB，里面有一份 `data-parcel-manifest` JSON，和生产文档里的 cascade invalidation 说明对得上。
+Bundle size tells a different story. Parcel 3's raw JS output is ~29% larger than Parcel 2's (514,447 → 664,885 bytes), and ~36% larger after gzip (136,665 → 185,427 bytes). That tracks with the removal of scope hoisting, though I did not run a module-by-module diff to prove the entire delta comes from that single change, so I will leave it at that. Rspack still uses webpack-style module concatenation and `splitChunks`, producing the smallest gzipped JS of the three. Parcel 3's entry HTML grows from ~300 bytes to ~2.5 KB, containing a `data-parcel-manifest` JSON blob—consistent with the cascade-invalidation design in the production docs.
 
-要把同一份源码接进三个打包器，默认行为也不完全一样。Parcel 2 默认没有完整跟随 package `exports`，要给 `@parcel/resolver-default` 加上 `packageExports: true` 才能解析 `react-router@7`（迁移指南写 Parcel 3「Package `exports` are always enabled」）；Rspack 的 CSS Modules 默认导出的是具名绑定，要对齐 Parcel 的默认对象导出需要 `namedExports: false`；`rspack serve` 在只针对 web 的编译器上，若用户没写 `lazyCompilation`，会默认给动态 import 打开延迟编译，懒路由里的文件改了不会马上重建。这些不是谁对谁错，而是「公平对比」本身就要付的配置税。
+Wiring the exact same codebase into all three bundlers also exposed differences in defaults. Parcel 2 does not fully respect package `exports` by default and needs `packageExports: true` on `@parcel/resolver-default` to resolve `react-router@7` (the migration guide notes that in Parcel 3, "Package `exports` are always enabled"); Rspack's CSS Modules emit named bindings by default and need `namedExports: false` to match Parcel's default object export; and `rspack serve` on a web-only compiler enables lazy compilation for dynamic imports by default unless `lazyCompilation` is explicitly set, meaning edits to files behind lazy routes won't trigger an immediate rebuild. None of these are right or wrong—just the configuration tax you pay for an apples-to-apples comparison.
 
-测量脚本、配置和原始 CSV 在 [`labs/parcel3-bench/`](https://github.com/Lios09/Blog/tree/main/labs/parcel3-bench)。数字来自每组 5 次取中位数的墙钟时间和 GNU time 峰值 RSS；本文不再展开复现步骤。
+The benchmark scripts, configs, and raw CSVs live in [`labs/parcel3-bench/`](https://github.com/Lios09/Blog/tree/main/labs/parcel3-bench). Numbers are 5-run medians of wall-clock time and GNU time peak RSS; I won't repeat the reproduction steps here.
 
-## 6. 什么时候选 Parcel 3、Rspack 还是 Parcel 2
+## 6. When to Pick Parcel 3, Rspack, or Parcel 2
 
-我会这样看这三种工具。
+Here is how I view the three options.
 
-如果项目主要用 Parcel 已经内置的那些语言，构建跑在干净的 CI runner 上，在意冷启动和内存，并且能接受 alpha 的缺口、以及目前更大的 JS 产物，Parcel 3 的方向是对的。它把「核心停在 JavaScript」这件事整个拿掉了，缓存哲学也和 CI 的使用方式对齐。前提是你不依赖需要完整 Node 的 JS 插件，也不急着要 compressor、`.d.ts` 生成或可编程 API。
+If your project sticks mostly to the languages Parcel already supports natively, builds on clean CI runners, cares about cold startup and memory, and can live with alpha gaps as well as currently larger JS bundles, Parcel 3 is moving in the right direction. It removes the entire "core stuck in JavaScript" layer, and its caching philosophy fits CI workflows well—provided you do not rely on JS plugins that need full Node APIs, or urgently need compressors, `.d.ts` generation, or a programmatic API.
 
-如果已经在 webpack 生态里，或者更在意第一次下载的 gzip 体积，Rspack 仍然非常有竞争力。这份应用上它的 JS gzip 最小，打开 persistent cache 之后本机反复构建也接近 Parcel 3 再跑一次冷构建的速度。它走的是另一条路：CLI 还在 Node 里，核心在 Rust，插件和 webpack 的心智模型可以接着用。
+If you are already in the webpack ecosystem or care more about initial gzip transfer size, Rspack remains very competitive. On this app it produced the smallest gzipped JS, and with persistent caching enabled, repeated local builds nearly match a fresh Parcel 3 cold build. It takes a different path: the CLI stays in Node while the core lives in Rust, letting you keep webpack's mental model and plugin ecosystem.
 
-如果现有项目已经绑在 Parcel 2 的插件、磁盘缓存和 scope hoisting 上，现在不必为了那句「100 倍」迁到 alpha。Parcel 2 在这份中型应用上只需大约 1.6 秒，慢是相对的；它换来的是更成熟的 Node 插件生态，以及更小的 JS 产物。等 Parcel 3 把公告里那些缺口补上，再看体积策略会不会往回调，会更从容。
+If an existing project is tied to Parcel 2's plugins, disk cache, and scope hoisting, there is no need to jump onto an alpha chasing the "100x" headline. Parcel 2 builds this mid-sized app in ~1.6 seconds—slowness is relative—and in return you get a mature Node plugin ecosystem and smaller JS output. Waiting until Parcel 3 fills in the gaps listed in the announcement, and seeing whether its bundle-size trade-offs evolve, is the calmer call.
 
-我不会再追 100× 这个数字。它写在 React Spectrum 那种规模的冷开发构建上，换到 390 个模块的生产构建，倍数掉下来更像缩放规律，而不是实现没达标。更值得看的是这次重写选了什么、丢掉了什么：一条不再经过 Node 的原生管线，换来的是冷构建和内存，付出去的是插件生态、scope hoisting，以及 alpha 阶段还没补齐的那些能力。
+I am done chasing the 100× figure. That number came from cold dev builds at React Spectrum's scale; dropping down to a 390-module production build shrinks the multiplier as a matter of scaling, not because the implementation fell short. What actually matters is what this rewrite chose to keep and what it chose to give up: a native pipeline free of Node buys you cold-build speed and lower memory, paid for with the plugin ecosystem, scope hoisting, and the features still missing in alpha.
 
-## 参考
+## References
 
-- [Announcing Parcel 3 alpha（2026-11-04）](https://v3.parceljs.org/blog/v3-alpha/)——「up to 100x faster than v2」、独立 Rust 二进制、v2 核心仍为 JavaScript 的四条限制、冷构建优先的缓存哲学、React Spectrum 三个入口的规模描述、内置 Tailwind / React Compiler / MDX、「不到 30 MB / Parcel 2 安装约 120 MB」、`parcel@next` 与 `@parcel/parcel3` 并排安装。
-- [Migration from Parcel 2](https://v3.parceljs.org/migration/parcel-2/)——`parcel3` 命令与 `--dist-dir`、不再写磁盘缓存、package `exports` 默认开启、scope hoisting 已移除、CLI 删除 `--cache-dir`、packager 由核心自己处理。
-- [Parcel 3 CLI](https://v3.parceljs.org/features/cli/)——`parcel serve` / `parcel build`、`--no-source-maps`、`--dist-dir`、`--no-optimize`。
-- [Parcel 3 Production](https://v3.parceljs.org/features/production/)——生产模式默认压缩、入口 HTML 里的 bundle manifest（避免级联失效）。
-- [Parcel 3 React](https://v3.parceljs.org/recipes/react/) 与 [JavaScript：React Compiler](https://v3.parceljs.org/languages/javascript/)——`reactCompiler` 需在 `.parcelrc` 里显式打开；Tailwind 需加入 `@parcel/transformer-tailwind`。
-- [Parcel 3 MDX](https://v3.parceljs.org/languages/mdx/)——MDX 开箱即用。
-- [Announcing Rspack 2.3（2026-10-29）](https://rspack.rs/blog/announcing-2-3)——SWC Next、相对 2.2 约 5%（部分大项目至 20%）的构建加速、某真实项目峰值 RSS 28.3 → 20.5 GiB、新缓存默认关闭、`splitChunks.dedupDepth: 1` 在 production 默认开启。
-- [Rspack Cache](https://rspack.rs/config/cache)——development 默认内存缓存，production 默认 `false`；persistent cache 的配置项。
-- [Rspack React](https://rspack.rs/guide/tech/react)——`builtin:swc-loader`、React Compiler 通过 `jsc.transform.reactCompiler` 开启（Rspack ≥ 2.1）。
-- 本文的测量脚本和原始 CSV：[`labs/parcel3-bench/`](https://github.com/Lios09/Blog/tree/main/labs/parcel3-bench)。这些是作者自己的测量，不是 Parcel 或 Rspack 的代码。
+- [Announcing Parcel 3 alpha (2026-11-04)](https://v3.parceljs.org/blog/v3-alpha/) — "up to 100x faster than v2", standalone Rust binary, four limitations of v2's JavaScript core, cold-build-first caching philosophy, scale of the three React Spectrum entry points, built-in Tailwind / React Compiler / MDX, "less than 30 MB" vs Parcel 2's ~120 MB install size, and installing `parcel@next` or `@parcel/parcel3` side by side.
+- [Migration from Parcel 2](https://v3.parceljs.org/migration/parcel-2/) — `parcel3` CLI and `--dist-dir`, no disk cache, package `exports` enabled by default, removal of scope hoisting, removal of `--cache-dir`, and packaging handled by the core.
+- [Parcel 3 CLI](https://v3.parceljs.org/features/cli/) — `parcel serve` / `parcel build`, `--no-source-maps`, `--dist-dir`, `--no-optimize`.
+- [Parcel 3 Production](https://v3.parceljs.org/features/production/) — minification enabled by default in production, bundle manifest in entry HTML to avoid cascading invalidation.
+- [Parcel 3 React](https://v3.parceljs.org/recipes/react/) and [JavaScript: React Compiler](https://v3.parceljs.org/languages/javascript/) — `reactCompiler` must be enabled explicitly in `.parcelrc`; Tailwind requires adding `@parcel/transformer-tailwind`.
+- [Parcel 3 MDX](https://v3.parceljs.org/languages/mdx/) — MDX works out of the box.
+- [Announcing Rspack 2.3 (2026-10-29)](https://rspack.rs/blog/announcing-2-3) — SWC Next, ~5% faster builds than 2.2 (up to 20% on some large projects), peak RSS dropping from 28.3 → 20.5 GiB on a real-world project, new cache off by default, and `splitChunks.dedupDepth: 1` enabled by default in production.
+- [Rspack Cache](https://rspack.rs/config/cache) — memory cache by default in development, `false` by default in production, and persistent cache options.
+- [Rspack React](https://rspack.rs/guide/tech/react) — `builtin:swc-loader` and enabling React Compiler via `jsc.transform.reactCompiler` (Rspack ≥ 2.1).
+- Measurement scripts and raw CSVs for this post: [`labs/parcel3-bench/`](https://github.com/Lios09/Blog/tree/main/labs/parcel3-bench). These are the author's own measurements, not code from Parcel or Rspack.

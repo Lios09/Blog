@@ -1,6 +1,6 @@
 ---
-title: "KV-cache 感知的推理路由：读 Kinference 并用 Go 实测"
-description: "读 Kinference 的 PredictedTTFT 与 InferencePolicy，并用 Go mock 对比轮询、前缀亲和与综合打分在热点负载下的表现。"
+title: "KV-Cache-Aware Inference Routing: Reading Kinference and Benchmarking in Go"
+description: "A walkthrough of Kinference's PredictedTTFT and InferencePolicy, paired with a Go mock benchmark comparing round-robin, prefix-affinity, and combined scoring under hot-prefix workloads."
 date: "2026-11-08"
 author: "Lios09"
 tags:
@@ -14,78 +14,78 @@ published: true
 featured: false
 ---
 
-## 1. 先界定数字：95% 和 7.4× 是谁、在什么条件下测的
+## 1. Grounding the Numbers First: What 95% and 7.4× Actually Measure
 
-Kinference 由 Buoyant 在 2026-11-04 通过 [vLLM 博客](https://vllm-project.github.io/2026/11/04/introducing-kinference.html)发布，代码在 [Kinference-AI/kinference](https://github.com/Kinference-AI/kinference)（Apache 2.0）。博客正文只给了两句结论：在某一类负载上，相比标准 Kubernetes 负载均衡（kube-proxy 背后的 Service），**中位 TTFT 降低 95%、中位端到端延迟降低 45%**；在容量测试里，**shared-prefix 负载 goodput 为 7.4×，multiturn 约 3.5×**。详细方法在它链接的 [Buoyant 基准文章](https://buoyant.io/blog/distributed-inference-benchmarks-kinference-vs-plain-kubernetes)里，本文的数字都来自这两篇，没有从图片估读。
+Kinference was announced by Buoyant on 2026-11-04 on the [vLLM blog](https://vllm-project.github.io/2026/11/04/introducing-kinference.html), with source code at [Kinference-AI/kinference](https://github.com/Kinference-AI/kinference) (Apache 2.0). The announcement post itself gives just two headline claims: on a certain class of workload, compared to standard Kubernetes load balancing (a Service backed by kube-proxy), **median TTFT drops by 95% and median end-to-end latency drops by 45%**; in capacity testing, **goodput is 7.4× on shared-prefix workloads and about 3.5× on multiturn**. The methodology lives in the linked [Buoyant benchmark post](https://buoyant.io/blog/distributed-inference-benchmarks-kinference-vs-plain-kubernetes). Every figure cited here comes directly from those two posts—nothing was eyeballed from charts.
 
-| 项目          | Buoyant 公布的测试条件                                                                                                                                        |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 集群          | AWS；两套相同的 vLLM 0.31.0 池，各 3 个 pod，每个 pod 一张 L40S                                                                                               |
-| 模型          | Qwen-3.8-27B-FP8，dense                                                                                                                                       |
-| 对照          | 一个 OpenAI chat-completion 端点走 Kinference，另一个直接打 Service（ClusterIP）；kube-proxy iptables 模式按新连接随机选 pod，GuideLLM 几乎每个请求都开新连接 |
-| 压测工具      | GuideLLM 0.8.1，独立节点                                                                                                                                      |
-| shared-prefix | 24 个 16,000 token 的共享前缀之一 + 256 个独有 token，输出 256                                                                                                |
-| multiturn     | 8 轮对话：首轮 8,000 token，之后每轮新增 400 token 加历史，输出 200                                                                                           |
-| control       | 16,256 token 完全独立的 prompt，输出 256                                                                                                                      |
+| Item          | Test Conditions Reported by Buoyant                                                                                                                                                                                                                |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Cluster       | AWS; two identical vLLM 0.31.0 pools, 3 pods each, 1× L40S per pod                                                                                                                                                                                 |
+| Model         | Qwen-3.8-27B-FP8, dense                                                                                                                                                                                                                            |
+| Baseline      | One OpenAI chat-completion endpoint routed through Kinference, the other hitting a Service (ClusterIP) directly; kube-proxy in iptables mode selects a random pod per new connection, and GuideLLM opens a new connection for almost every request |
+| Load gen      | GuideLLM 0.8.1 on a separate node                                                                                                                                                                                                                  |
+| shared-prefix | One of 24 shared prefixes of 16,000 tokens + 256 unique tokens, 256 output tokens                                                                                                                                                                  |
+| multiturn     | 8-turn conversations: 8,000 tokens on turn 1, then +400 new tokens plus history per subsequent turn, 200 output tokens                                                                                                                             |
+| control       | 16,256-token completely independent prompts, 256 output tokens                                                                                                                                                                                     |
 
-两组结果的口径不同，不能混用：
+The two sets of numbers use different measurement setups and should not be conflated:
 
-| 数字           | 实际含义                                                                                                                                                  |
-| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 中位 TTFT −95% | **低负载延迟测试**（开环 Poisson，shared-prefix 12 req/min）：6.88 s → 0.31 s，比值 0.045，95% CI [0.042, 0.596]。multiturn 为 1.70 s → 0.59 s（约 −65%） |
-| 中位 E2E −45%  | 同一测试 shared-prefix：20.5 s → 11.3 s                                                                                                                   |
-| 7.4× goodput   | **容量测试**（闭环固定并发 4–32）里「峰值对峰值」：kinference 在并发 32 的 103.0 req/min ÷ service 在并发 16 的 14.0 req/min。两个峰值不在同一并发        |
-| ≈3.5×          | multiturn 峰值 82.7（并发 24）÷ 23.8（并发 8）                                                                                                            |
-| SLO            | 不是交互式标准：shared-prefix 为 90% TTFT ≤ 8 s，multiturn 为 90% TTFT ≤ 4 s，由空闲时未命中 TTFT（6.7 s / 3.3 s）加余量得出                              |
+| Metric           | What It Actually Means                                                                                                                                                                                         |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Median TTFT −95% | **Low-load latency test** (open-loop Poisson, shared-prefix at 12 req/min): 6.88 s → 0.31 s, ratio 0.045, 95% CI [0.042, 0.596]. Multiturn goes 1.70 s → 0.59 s (about −65%)                                   |
+| Median E2E −45%  | Same shared-prefix test: 20.5 s → 11.3 s                                                                                                                                                                       |
+| 7.4× goodput     | **Capacity test** (closed-loop fixed concurrency 4–32), "peak-to-peak": Kinference's 103.0 req/min at concurrency 32 ÷ Service's 14.0 req/min at concurrency 16. The peaks are at different concurrency levels |
+| ≈3.5×            | Multiturn peak 82.7 (concurrency 24) ÷ 23.8 (concurrency 8)                                                                                                                                                    |
+| SLO              | Not an interactive threshold: shared-prefix uses 90% TTFT ≤ 8 s, multiturn uses 90% TTFT ≤ 4 s, derived from idle cold-miss TTFT (6.7 s / 3.3 s) plus headroom                                                 |
 
-还有两个值得记住的细节：control 负载的中位 TTFT 两边无差别（6.92 s vs 6.83 s），但 p95 从 21.46 s 降到 12.33 s，作者推测来自预测里也用了 vLLM 队列长度；而 service 一侧在所有测过的并发下都没有达到 SLO。
+Two additional details are worth keeping in mind: on the control workload, median TTFT is indistinguishable between the two setups (6.92 s vs. 6.83 s), yet p95 drops from 21.46 s to 12.33 s—the author attributes this to the predictor also incorporating vLLM queue depth. Meanwhile, the plain Service side failed to meet SLO at every tested concurrency level.
 
-**这些是 Buoyant 自测、3 个 GPU、一个模型的结果。** 它们说明了缓存亲和在长前缀负载上的量级，但不是任意集群的承诺；作者自己也写了「原始数字不重要，比值才重要」。
+**These are Buoyant's own benchmarks on 3 GPUs and a single model.** They illustrate the order of magnitude of cache affinity on long-prefix workloads, not a guarantee for arbitrary clusters; the author explicitly notes that "the raw numbers don't matter; the ratios do."
 
 ---
 
-## 2. 为什么轮询会浪费 prefix cache
+## 2. Why Round-Robin Wastes the Prefix Cache
 
-vLLM 的 prefix caching 以固定长度的 block 为单位复用 KV。一个 block 能不能复用，取决于它**以及它之前的全部 token** 是否与已缓存内容相同，所以 block 的标识是一条哈希链：
+vLLM's prefix caching reuses KV state in fixed-length blocks. Whether a block can be reused depends on whether that block **and every token preceding it** match what is already cached, so each block is identified by a chained hash:
 
 ```text
 tokens:  [ system prompt ............................ ][ user ...... ]
-blocks:  | B0 | B1 | B2 | ... | B124 |                 | B125 | ... |  partial (不缓存)
+blocks:  | B0 | B1 | B2 | ... | B124 |                 | B125 | ... |  partial (not cached)
 hash:    h0=H(0,B0)  h1=H(h0,B1)  h2=H(h1,B2) ...  h124=H(h123,B124)  h125=H(h124,B125) ...
 
-worker 的缓存里只要 h0..h124 都在，这次 prefill 只需算 B125 之后的部分。
-第一个缺失的 block 之后，哪怕后面的哈希碰巧还在，也全部作废。
+As long as h0..h124 are in the worker's cache, prefill only needs to compute from B125 onward.
+After the first missing block, everything downstream is invalidated—even if later hashes happen to be cached.
 ```
 
-把 N 个 worker 当成无状态副本轮询时，每个热门前缀都要在每一个 worker 上各算一遍；更糟的是，每个 worker 都得为全部前缀腾地方，总工作集超过单卡缓存就开始互相驱逐。前缀感知路由的价值，是让「同一前缀尽量落到同一张卡」，把集群缓存从 N 份重复副本变成接近 N 倍容量的分区。
+When you round-robin across N workers as if they were stateless replicas, every hot prefix has to be computed once per worker. Worse still, every worker has to make room for the entire set of prefixes, so once the working set exceeds a single GPU's cache, prefixes start evicting one another. The value of prefix-aware routing is steering the same prefix to the same GPU whenever possible, turning cluster cache from N duplicated copies into a partitioned cache with close to N× the effective capacity.
 
-但只看前缀会出另一个问题：热门前缀会把流量全部吸到同一张卡上。Kinference 的做法不是「命中最多的赢」，而是把命中和负载折算成同一个单位——预测的 TTFT 毫秒数。
+Looking only at prefixes, however, creates the opposite problem: a hot prefix pulls all traffic onto a single GPU. Kinference does not simply pick "whichever worker has the most hits"—instead, it converts both cache hits and worker load into a single common unit: predicted TTFT in milliseconds.
 
 ---
 
-## 3. Kinference 的一次 pick：从 token 到 PredictedTTFT
+## 3. Inside a Kinference Pick: From Tokens to PredictedTTFT
 
-以下基于 2026-11-06 03:11 PST 的提交 `be2a7ad`（`git clone --depth 1`）。README 开头就说明了它的定位：它本身不转发流量，而是暴露一个 gRPC 接口，**输入请求、返回该去的端点和（可能改写后的）body**，需要和网关配对使用（例如 Buoyant Gateway）；KV 事件处理用的是 NVIDIA Dynamo 的 `dynamo-kv-router` crate。
+Everything below is based on commit `be2a7ad` from 2026-11-06 03:11 PST (`git clone --depth 1`). The README states its role up front: Kinference does not proxy traffic itself; it exposes a gRPC interface that **takes a request and returns the target endpoint plus a (possibly rewritten) request body**, meant to be paired with a gateway such as Buoyant Gateway. KV event handling uses NVIDIA Dynamo's `dynamo-kv-router` crate.
 
-### 3.1 五个步骤与状态来源
+### 3.1 Five Stages and State Sources
 
-`docs/request-flow.md` 把 `pick_and_record` 拆成 Parse → Resolve model → Score → Select → Commit 五步。和路由质量直接相关的是这几件事：
+`docs/request-flow.md` breaks `pick_and_record` into five stages: Parse → Resolve model → Score → Select → Commit. The parts that directly determine routing quality are:
 
-| 环节     | 仓库里的做法                                                                                                                                                               |
-| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 分词     | 每个 profile 选 `render`（调 vLLM 的 `/v1/chat/completions/render`，默认）、`local`（进程内 `tokenizers` + `minijinja`）或 `compare`（以 render 为准、本地并跑并计数分歧） |
-| 前缀匹配 | 按 worker set 的 `kvBlockSize` 把 token 切块算哈希，在每个 pool 一棵的 radix tree 里查每个 worker 的匹配块数                                                               |
-| 索引来源 | 每个 worker 一个 ZMQ SUB socket 收 vLLM 的 KV 事件，一个 DEALER socket 在序号出现空洞时请求 replay                                                                         |
-| 负载     | 周期性抓取 vLLM `/metrics`（队列、运行数、KV 使用率、完成速率）                                                                                                            |
-| 在途补偿 | Commit 时把这次请求的前缀记为 dispatched，「让下一次 pick 在引擎事件到达前就给这个 worker 记上」                                                                           |
-| 闭环     | 网关回报首 token 和末 token；回报释放在途状态，并记录预测值与实测值，供调参                                                                                                |
-| 退化     | 分词全部失败时只按负载选；前缀索引出错也退化为 load-only                                                                                                                   |
+| Stage            | Implementation in the Repo                                                                                                                                                                                                   |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tokenization     | Per profile, chooses `render` (calls vLLM's `/v1/chat/completions/render`, default), `local` (in-process `tokenizers` + `minijinja`), or `compare` (authoritative `render`, runs `local` in parallel and counts divergences) |
+| Prefix matching  | Chunks tokens by the worker set's `kvBlockSize`, hashes each block, and looks up matched block counts per worker in a per-pool radix tree                                                                                    |
+| Index source     | One ZMQ SUB socket per worker receiving vLLM KV events, plus a DEALER socket to request replay when a sequence gap is detected                                                                                               |
+| Load metrics     | Periodically scrapes vLLM `/metrics` (queue depth, running count, KV cache utilization, completion rate)                                                                                                                     |
+| In-flight credit | At Commit, records the request's prefix as dispatched "so the next pick credits this worker before the engine event arrives"                                                                                                 |
+| Feedback loop    | Gateway reports first token and final token; reports release in-flight state and log predicted vs. observed values for calibration                                                                                           |
+| Degradation      | If tokenization fails completely, falls back to load-only selection; prefix index errors also degrade to load-only                                                                                                           |
 
-另外两条不变量对排障很重要：worker 的身份是 pod UID 的哈希，**pod 重启就是一个缓存为空的新 worker**；worker 上报的 block size 与 pool 不一致时，ingest 任务会请求把它驱逐。
+Two other invariants matter for debugging: worker identity is a hash of the pod UID, so **a pod restart looks like a brand-new worker with an empty cache**; and if a worker reports a `kvBlockSize` that disagrees with its pool, the ingest task requests that the worker be evicted.
 
-### 3.2 预测公式：真实代码
+### 3.2 The Prediction Formula: Actual Code
 
-打分在 `crates/kinference-router/src/picker.rs`，注释写明「Pure arithmetic, no I/O」。总预测是六项相加：
+Scoring lives in `crates/kinference-router/src/picker.rs`, with a comment stating "Pure arithmetic, no I/O." The total prediction is the sum of six terms:
 
 ```rust
 impl WaitPrediction {
@@ -100,7 +100,7 @@ impl WaitPrediction {
 }
 ```
 
-其中 prefill 不是线性的，而是带注意力项的二次式：
+Prefill is not linear—it is quadratic with an attention cross-term:
 
 ```rust
 /// prefill_ms = a × n_uncached + c × n_uncached × n_total
@@ -112,7 +112,7 @@ pub fn prefill_ms_for(predictor: &PredictorConfig, uncached: u32, total: u32) ->
 }
 ```
 
-这里 `u`、`t` 的单位是 **block** 而不是 token。`predicted_wait_ms` 用 `total_blocks - matched_blocks` 作为未命中块数：
+Here `u` and `t` are measured in **blocks**, not tokens. `predicted_wait_ms` passes `total_blocks - matched_blocks` as the uncached block count:
 
 ```rust
     let uncached_blocks = w.total_blocks.saturating_sub(w.matched_blocks);
@@ -130,7 +130,7 @@ pub fn prefill_ms_for(predictor: &PredictorConfig, uncached: u32, total: u32) ->
     let decode_contention_ms = effective_qr * predictor.forward_pass_ms;
 ```
 
-队列项 `q_ms` 不是「队列长度 × 常数」那么简单。`compute_queue_cost` 对**自己派出去、还没看到首 token** 的每个请求，按「已过去时间 / 估计 prefill 时间」算进度，只计剩余部分；超过 `inflight_concurrent_capacity` 的、或者 worker 已经报告有排队的，按全额 prefill 计；再加上引擎报告在排队、但不是自己派的那部分（`unknown_q_count`）按每条固定毫秒计：
+The queue term `q_ms` is more nuanced than `queue_len × constant`. For each request **that the router itself dispatched and has not yet seen a first token for**, `compute_queue_cost` estimates progress as `elapsed_ms / estimated_prefill_ms` and counts only the remaining portion. Requests beyond `inflight_concurrent_capacity`, or any request when the worker already reports a non-empty waiting queue, are counted at full prefill cost. On top of that, any queued requests reported by the engine that the router did not dispatch itself (`unknown_q_count`) are charged a fixed millisecond cost per entry:
 
 ```rust
     let unknown_q_count = w.queue_waiting.saturating_sub(inflight_count);
@@ -150,31 +150,31 @@ pub fn prefill_ms_for(predictor: &PredictorConfig, uncached: u32, total: u32) ->
     let unknown_cost_ms = unknown_q_count as f32 * q_rate_ms_per_entry;
 ```
 
-`q_running_ms` 是一个「帐篷形」惩罚：运行中请求数为 0 时为 0，在 `peak_qr` 处达到峰值，到 `falloff_qr` 回到 0。代码注释的解释是：只有一两个请求在跑时，新 prefill 要和它们争 GPU 却并不进 batch；五个以上时「几乎免费地搭车」。这条是作者在自己机器上观测出来的经验形状，注释里写的是「calibrated against the observed slow-mode mean-TTFT delta」。
+`q_running_ms` is a "tent-shaped" penalty: 0 when zero requests are running, rising to a peak at `peak_qr`, and falling back to 0 by `falloff_qr`. The code comment explains the intuition: when only one or two requests are running, a new prefill contends for the GPU without batching efficiently alongside them, whereas with five or more running, it "piggybacks almost for free." This is an empirical curve fitted on the author's own hardware—the comment describes it as "calibrated against the observed slow-mode mean-TTFT delta."
 
-### 3.3 代码默认值和 Helm 默认值不一样
+### 3.3 Code Defaults Differ from Helm Defaults
 
-同一组参数在 `profile.rs` 的 serde 默认值与 `charts/kinference/values.yaml` 的 `default` profile 里不同，部署时以 chart 为准：
+The same parameters carry different defaults in `profile.rs`'s serde definitions versus the `default` profile in `charts/kinference/values.yaml`. In deployment, the chart wins:
 
-| 参数                                        | `profile.rs` 默认 | Helm `values.yaml` | 作用                   |
-| ------------------------------------------- | ----------------: | -----------------: | ---------------------- |
-| `base_ms`                                   |               400 |                400 | 每请求固定截距         |
-| `queue_ms_per_entry`                        |              1000 |                0.2 | 未知排队条目的单价     |
-| `attention_uncached_block_ms` (a)           |               2.3 |                2.3 | 每未命中块线性项       |
-| `attention_uncached_per_every_block_ms` (c) |             0.009 |               0.03 | 注意力二次项           |
-| `q_running_penalty_peak_ms`                 |               700 |          0（关闭） | 帐篷惩罚               |
-| `forward_pass_ms`                           |         0（关闭） |                  5 | 每个并行 decode 的代价 |
-| `top_k_min` / `top_k_fraction`              |           2 / 0.2 |            1 / 0.0 | chart 下为纯 argmin    |
-| `tie_tolerance_ms`                          |                50 |                  0 | 视为平局的容差         |
-| `replication_threshold_pct`                 |         0（关闭） |                 10 | 热前缀复制，见下       |
+| Parameter                                   | `profile.rs` Default | Helm `values.yaml` | Role                                  |
+| ------------------------------------------- | -------------------: | -----------------: | ------------------------------------- |
+| `base_ms`                                   |                  400 |                400 | Per-request constant intercept        |
+| `queue_ms_per_entry`                        |                 1000 |                0.2 | Cost per unknown queued entry         |
+| `attention_uncached_block_ms` (a)           |                  2.3 |                2.3 | Linear term per uncached block        |
+| `attention_uncached_per_every_block_ms` (c) |                0.009 |               0.03 | Quadratic attention term              |
+| `q_running_penalty_peak_ms`                 |                  700 |            0 (off) | Tent-shaped running penalty           |
+| `forward_pass_ms`                           |              0 (off) |                  5 | Cost per concurrent decode            |
+| `top_k_min` / `top_k_fraction`              |              2 / 0.2 |            1 / 0.0 | Pure argmin under the chart           |
+| `tie_tolerance_ms`                          |                   50 |                  0 | Tolerance for treating scores as tied |
+| `replication_threshold_pct`                 |              0 (off) |                 10 | Hot-prefix replication, see below     |
 
-`values.yaml` 注释写的是「Starting points; refit from this profile's observation events」，即这些系数需要用自己集群的观测事件重新拟合。
+The comment in `values.yaml` reads "Starting points; refit from this profile's observation events"—meaning these coefficients are meant to be refitted against observation logs from your own cluster.
 
-### 3.4 选择：top-K、在途数平局、热前缀复制
+### 3.4 Selection: Top-K, In-Flight Tie-Breaking, and Hot-Prefix Replication
 
-`pick_endpoint` 先按预测值排序，取 `max(top_k_min, ceil(n × top_k_fraction))` 个以及在截止线 `max(第 K 名, 最优 + tie_tolerance_ms)` 内的全部，**再在其中只保留在途数最少的，最后均匀随机**。注释说明这是为了防止「冷启动时预测全相同，把所有请求都送给第一个 worker」。
+`pick_endpoint` sorts workers by predicted TTFT, keeps the top `max(top_k_min, ceil(n × top_k_fraction))` plus any worker within `max(k-th score, best + tie_tolerance_ms)`, **filters that set down to those with the fewest in-flight requests, and breaks remaining ties uniformly at random**. The comment explains this avoids sending every request to the first worker during cold start when all predictions are identical.
 
-更直接针对热点的是 `cache_replication_override`。它只在全部条件成立时把选择换到一个冷 worker：功能开启；原选择已经「warm」（radix tree 匹配不少于 `replication_warm_threshold_fraction` 的块，默认 0.5）；warm 的 worker 少于 `replication_warm_target`（默认 2）；存在既不 warm 也不在预热中的候选；且这个候选的预测值不超过最优值的 `1 + replication_threshold_pct/100`。Helm 默认开启为 10%：
+Hotspots are addressed even more directly by `cache_replication_override`. It overrides the chosen worker with a cold worker only when all of the following hold: the feature is enabled; the originally chosen worker is already "warm" (radix tree matches at least `replication_warm_threshold_fraction` of blocks, default 0.5); fewer than `replication_warm_target` workers (default 2) are warm; there exists a candidate that is neither warm nor currently warming; and that candidate's predicted TTFT is within `1 + replication_threshold_pct/100` of the best score. The Helm chart enables this by default at 10%:
 
 ```rust
     let extra_cost = cand_ms - best_ms;
@@ -185,17 +185,17 @@ pub fn prefill_ms_for(predictor: &PredictorConfig, uncached: u32, total: u32) ->
     }
 ```
 
-也就是说，即使按预测值应该继续走热卡，只要「多付的代价不超过 10%」，它会主动把前缀播种到第二张卡。本文第 7 节的热点负载，正是这个机制想避免的场景。
+In other words, even when raw predicted TTFT still favors the hot GPU, as long as the extra latency penalty is no more than 10%, Kinference proactively seeds the prefix onto a second GPU. The hot-prefix workload in Section 7 below reproduces the exact failure mode this mechanism is meant to prevent.
 
-另一个函数 `compute_layered_overlap` 处理「在途但还没写进缓存的前缀」：把每个在途请求当作一层，按新旧乘衰减系数 α，只累计每层超出更新层的部分；α = 1（默认）时退化为「所有来源里最长的匹配」。
+A separate helper, `compute_layered_overlap`, handles prefixes that are in flight but not yet committed to the KV cache: it treats each in-flight request as a layer, decays older layers by a factor α, and only credits the portion of each layer that extends past newer layers. At α = 1 (the default), this reduces to the longest match across all sources.
 
 ---
 
-## 4. InferencePolicy：consider / exclude / select / onEmpty
+## 4. InferencePolicy: consider / exclude / select / onEmpty
 
-### 4.1 CRD 里的语义
+### 4.1 Semantics in the CRD
 
-Schema 在 `charts/kinference-crds/templates/kinference.buoyant.io_inferencepolicies.yaml`。规则级的描述是「The first rule to match wins」，`matches` 中「同一条目内 AND、条目之间 OR；没有 matches 的规则匹配一切，必须放在最后」。`route` 下四个字段的原文定义（节选）：
+The schema lives in `charts/kinference-crds/templates/kinference.buoyant.io_inferencepolicies.yaml`. At the rule level, "The first rule to match wins," and within `matches`, fields inside one entry are ANDed while entries are ORed; a rule with no `matches` matches everything and must come last. The verbatim schema descriptions for the four fields under `route` (excerpted):
 
 ```yaml
 consider:
@@ -226,11 +226,11 @@ onEmpty:
   default: Reject
 ```
 
-`spec.unmatched` 则是 `enum: [ServeLocal, Reject]`，默认 `ServeLocal`，决定没有任何规则命中时怎么办。`exclude[].drop` 可以按 `contextWindow`、`predictedTTFT`、`prefixCacheHitRatio`、`queuedPrompts`、`kvCacheUsage`、`model.name`，以及 `backend.type/name/readyEndpoints/observedTTFTP95/budgetExhausted` 剔除候选。每个 select tier 必须恰好用 `minimize`（`PredictedTTFT` 或 `EstimatedTTFT`）或 `order` 之一排序，CRD 用 CEL 规则强制「PredictedTTFT is Local-only」。
+`spec.unmatched` is `enum: [ServeLocal, Reject]` (default `ServeLocal`), controlling what happens when no rule matches at all. `exclude[].drop` can filter candidates by `contextWindow`, `predictedTTFT`, `prefixCacheHitRatio`, `queuedPrompts`, `kvCacheUsage`, `model.name`, as well as `backend.type/name/readyEndpoints/observedTTFTP95/budgetExhausted`. Every select tier must use either `minimize` (`PredictedTTFT` or `EstimatedTTFT`) or `order`, and the CRD enforces via CEL rules that "PredictedTTFT is Local-only."
 
-### 4.2 引擎怎样执行
+### 4.2 How the Engine Evaluates a Policy
 
-`crates/kinference-policy/src/engine.rs` 的 `evaluate` 依次做四件事：内置的上下文窗口适配（prompt + `max_tokens` 超过端点窗口的直接剔除）、作者写的 exclusions、有序 select tiers、tieBreak。exclude 的实现就是集合减法，`if` 守卫不匹配时整条 exclusion 跳过：
+`evaluate` in `crates/kinference-policy/src/engine.rs` runs four steps in order: built-in context-window fitting (dropping any endpoint whose window cannot hold prompt + `max_tokens`), user-defined exclusions, ordered select tiers, and `tieBreak`. `exclude` is straightforward set subtraction—if an `if` guard does not match, the entire exclusion is skipped:
 
 ```rust
     for ex in &route.exclude {
@@ -249,11 +249,11 @@ onEmpty:
     // --- select: ordered tiers, first with a survivor wins outright ------
 ```
 
-`Outcome::Empty` 之后由调用方处理：`onEmpty: Reject` 直接拒绝，`FallThrough` 则继续尝试下一条匹配的规则（模块注释里的伪代码）。编译期还会给出警告：匹配一切、又不是 `onEmpty: FallThrough` 的规则会让后面的规则永远不可达；没有 `backends` 子集的 tier 总有幸存者，其后的 tier 不可达；对本地端点用 `order` 排序且没有 `tieBreak: [Random]` 时，「the same endpoint wins every time, so one pod takes all of this tier's traffic」。
+`Outcome::Empty` is handled by the caller: `onEmpty: Reject` rejects immediately, while `FallThrough` continues to the next matching rule (as shown in the pseudocode in the module doc). The policy compiler also emits static warnings: a catch-all rule without `onEmpty: FallThrough` makes subsequent rules unreachable; a select tier without a `backends` subset always has survivors, making later tiers unreachable; and using `order` on local endpoints without `tieBreak: [Random]` warns that "the same endpoint wins every time, so one pod takes all of this tier's traffic."
 
-### 4.3 三个官方 YAML 分别表达什么
+### 4.3 What the Three Official YAML Examples Express
 
-**按复杂度降级到便宜模型，但仍比较缓存**（博客原文）：
+**Downgrading to a cheaper model on low complexity while still comparing cache** (verbatim from the blog):
 
 ```yaml
 rules:
@@ -267,9 +267,9 @@ rules:
       select: [{ minimize: PredictedTTFT }]
 ```
 
-`consider` 把客户端没点名的 `qwen-3.6-27b` 加入候选，两个模型的所有本地 worker 放在同一个 PredictedTTFT 下比较。意义在于：如果 glm-5.3 某张卡已经缓存了整段对话，「降级」反而要冷启动重算，未必更快。
+`consider` brings in `qwen-3.6-27b` even though the client didn't ask for it, putting all local workers for both models into the same `PredictedTTFT` comparison. The insight is that if a `glm-5.3` GPU already has the entire conversation cached, "downgrading" to a cold model that has to recompute everything from scratch may actually be slower.
 
-**burst-to-cloud**（博客原文）：
+**Burst-to-cloud** (verbatim from the blog):
 
 ```yaml
 exclude:
@@ -283,9 +283,9 @@ select:
   - { type: Provider, order: [bedrock, databricks] }
 ```
 
-先把排队超过 2 的本地 worker 剔除；第一档在剩余本地 worker 里按预测 TTFT 选；只有本地全部被剔除时，第一档为空，才落到第二档按 bedrock → databricks 的顺序选外部提供方。
+First, drop any local worker with more than 2 queued prompts; tier 1 picks among the remaining local workers by predicted TTFT; only when all local workers are excluded does tier 1 come up empty and fall through to tier 2, picking external providers in `bedrock` → `databricks` order.
 
-**PII fail-closed**（博客原文）：
+**PII fail-closed** (verbatim from the blog):
 
 ```yaml
 exclude:
@@ -298,22 +298,22 @@ select:
 onEmpty: Reject # fail closed
 ```
 
-带 `pii-detected` 标签的请求先失去所有 Provider 候选；如果本地也没有可用候选，`onEmpty: Reject` 拒绝请求，而不是退回到外部——这就是「fail closed」。
+Requests tagged `pii-detected` immediately lose all Provider candidates; if no local candidate is available either, `onEmpty: Reject` rejects the request rather than spilling outside the cluster—hence "fail closed."
 
-### 4.4 读代码时发现的几处落差
+### 4.4 Gaps Spotted While Reading the Code
 
-1. **请求 tag 目前没有来源。** CRD 对 `tag` 的描述原文：「Nothing sets tags on requests yet: the router sends an empty set, so a scalar, array or `containsAll` never matches and `{not: ...}` always matches.」`lifecycle.rs` 构造请求属性时也写着 `// Nothing produces tags yet.` 和 `tag: Vec::new()`。README 的 Known limitations 列出了尚未实现的 **Semantic classifiers**、Rate limiting、`/v1/messages` 和多副本。因此在这个提交上，第一和第三个示例里依赖 `complexity-low`、`pii-detected` 的部分不会生效：PII 示例的 `if` 守卫永远不匹配，exclusion 会被跳过。示例描述的是设计，不是当前可用的功能。
-2. **PII 示例的 tier 顺序。** 博客的文字说这是「在 GPU 池饱和时把请求 burst 到第三方」。但按 `evaluate` 的「first with a survivor wins outright」，这段 YAML 字面上把 Provider 放在第一档：没有 PII 标签、databricks 又没被剔除时，请求会直接选 databricks，而不会先看本地是否饱和。我没有部署运行这条策略，也没有看到 provider 健康度以外让它不存活的机制；这是我按代码语义对 YAML 字面的读法，可能是示例简化，不应当作已验证的线上行为。
-3. **第一个示例可能过不了 CRD 校验。** CRD 用 CEL 规则要求 `minimize: PredictedTTFT` 的 tier 要么自身限定 `type: Local`，要么 `consider` 的每一项都限定为 Local，报错信息是「PredictedTTFT is Local-only: constrain the tier or the candidate set to Local, or use EstimatedTTFT」。博客里的 `smart-semantic-routing` 两处都没有写 `type`。按规则字面，它应当在 apply 时被 API server 拒绝。我没有集群，也没能编译 `kinfctl` 来验证（仓库的 `rust-toolchain.toml` 要求 Rust 1.95.0，写作环境里只有 1.85.1），所以这一条只是对 schema 的阅读。
-4. **博客提到的 token rate limiting**，README 目前把 Rate limiting 列在缺失功能里。
+1. **Request tags have no producer yet.** The CRD's own description of `tag` states verbatim: "Nothing sets tags on requests yet: the router sends an empty set, so a scalar, array or `containsAll` never matches and `{not: ...}` always matches." When `lifecycle.rs` builds request attributes, it literally has `// Nothing produces tags yet.` and `tag: Vec::new()`. The README's Known limitations list **Semantic classifiers**, Rate limiting, `/v1/messages`, and multi-replica as not yet implemented. On this commit, therefore, the parts of examples 1 and 3 that rely on `complexity-low` and `pii-detected` do nothing: the PII example's `if` guard never matches, so the exclusion is skipped. The examples illustrate the intended design rather than working features today.
+2. **Tier ordering in the PII example.** The blog prose describes this as "bursting requests to a third party when the GPU pool saturates." Yet under `evaluate`'s "first with a survivor wins outright" rule, the YAML literally puts `Provider` in tier 1: without a PII tag, as long as `databricks` isn't excluded, traffic goes straight to `databricks` without checking whether local GPUs are saturated. I did not deploy or run this policy, nor did I see any mechanism besides provider health that would remove it from tier 1; this is simply a literal reading of the YAML against the engine code, and could be a simplified snippet rather than verified production behavior.
+3. **The first example may fail CRD validation.** The CRD has a CEL rule requiring that any tier with `minimize: PredictedTTFT` either constrain itself to `type: Local` or have every `consider` entry constrained to Local, with the error message `"PredictedTTFT is Local-only: constrain the tier or the candidate set to Local, or use EstimatedTTFT"`. The blog's `smart-semantic-routing` snippet omits `type` in both places. Reading the rule literally, the API server should reject it on apply. I didn't have a cluster and couldn't compile `kinfctl` to confirm (the repo's `rust-toolchain.toml` pins Rust 1.95.0, while my machine had 1.85.1), so this is strictly from reading the schema.
+4. **Token rate limiting mentioned in the blog** is currently listed under missing features in the README.
 
-这些不影响 KV 感知负载均衡本身——那部分的代码完整、注释详尽——但如果要用 policy 层做合规隔离，目前不能依赖 `tag`（路由器传入的是空集合），只能改用 `tenant`、`model`、`qos` 等已有的请求属性，或等标签来源落地。
+None of this diminishes the KV-aware load balancer itself—that part of the codebase is complete and thoroughly commented. Still, if you plan to use the policy layer for compliance isolation today, you cannot rely on `tag` (the router passes an empty set); you have to use existing request attributes like `tenant`, `model`, or `qos`, or wait until a tag producer lands.
 
 ---
 
-## 5. Go 实验：先把 mock 的假设全部摆出来
+## 5. The Go Experiment: Putting Every Mock Assumption on the Table
 
-**自己写的最小实现，非 Kinference 实现。** 没有用 Kinference 的代码，没有 GPU，没有 vLLM；三个组件都在一个 Go 进程里，但彼此之间走真实的 localhost HTTP 和 SSE 流式响应，TTFT 是客户端从发出请求到收到第一个内容 chunk 的时间。代码只用 Go 标准库，完整源码和原始数据放在 [`labs/kv-router/`](https://github.com/Lios09/Blog/tree/main/labs/kv-router)。
+**This is a minimal self-written implementation, not Kinference.** No Kinference code, no GPU, and no vLLM are involved. All three components run in a single Go process, communicating over real localhost HTTP and SSE streaming responses; TTFT is measured on the client from request send to receipt of the first content chunk. It uses only the Go standard library; full source and raw data live in [`labs/kv-router/`](https://github.com/Lios09/Blog/tree/main/labs/kv-router).
 
 ```text
   load generator (closed loop, C clients)
@@ -332,65 +332,65 @@ onEmpty: Reject # fail closed
           final SSE chunk: usage.prompt_tokens_details.cached_tokens
 ```
 
-### 5.1 mock worker 的全部参数
+### 5.1 Full Mock Worker Parameters
 
-| 参数       |                                             值 | 说明                                                                       |
-| ---------- | ---------------------------------------------: | -------------------------------------------------------------------------- |
-| token      |                     1 个空白分隔的词 = 1 token | 不是 BPE；路由器和 worker 默认用同一套渲染与切分                           |
-| block size |                                      16 tokens | 只有完整 block 可缓存，尾部不足一块的部分不缓存                            |
-| 缓存容量   |         2,500 blocks / worker（40,000 tokens） | block 粒度 LRU；写入时从尾到头 touch，使前缀头部最「新」，压力下先驱逐尾部 |
-| 前缀匹配   |                从第一个 block 起连续命中的块数 | 第一个缺失即停止                                                           |
-| prefill    |                    2 ms + 25 µs × 未命中 token | **每个 worker 同时只做一个 prefill**（互斥锁）                             |
-| decode     |         每个输出 token 1.5 ms（首 token 之后） | 32 个输出 token ≈ 46.5 ms；decode 之间互不干扰                             |
-| 并发       | 4 个运行槽位；槽位从排队到 decode 结束一直占用 | 等槽位的时间计入 TTFT                                                      |
-| 队列       |                     最多 64 个等待，超出回 429 | 本次所有运行都没有触发（err=0）                                            |
+| Parameter      |                                          Value | Notes                                                                                               |
+| -------------- | ---------------------------------------------: | --------------------------------------------------------------------------------------------------- |
+| Token          |          1 whitespace-separated word = 1 token | Not BPE; router and workers share the same rendering and splitting by default                       |
+| Block size     |                                      16 tokens | Only full blocks are cached; any trailing partial block is not cached                               |
+| Cache capacity |          2,500 blocks / worker (40,000 tokens) | Block-level LRU; inserted tail-to-head so prefix heads stay most recent and tails are evicted first |
+| Prefix match   |  Leading contiguous matching blocks from idx 0 | Stops at the first missing block                                                                    |
+| Prefill        |                 2 ms + 25 µs × uncached tokens | **Each worker runs only one prefill at a time** (mutex)                                             |
+| Decode         |      1.5 ms per output token (after first tok) | 32 output tokens ≈ 46.5 ms; decodes do not interfere with one another                               |
+| Concurrency    | 4 running slots; held from admit to decode end | Time waiting for a slot counts toward TTFT                                                          |
+| Queue          |                  Max 64 waiting, else HTTP 429 | Never triggered in any run here (`err=0`)                                                           |
 
-空闲时实测（`calibration.txt`，单 worker、串行 20 次）：一次 2,066 token、完全未命中的请求 TTFT 中位 **54.99 ms**（p99 56.62 ms）；2,000 token 已缓存时中位 **5.04 ms**（p99 5.36 ms）。据此把 TTFT SLO 定为 **100 ms**，即未命中空闲值加约 80% 余量——和 Buoyant「空闲未命中 TTFT + padding」的选法同一思路，但数值毫无可比性。SLO 是在主实验之前写进参数默认值的。
+Measured at idle (`calibration.txt`, single worker, 20 serial requests): a 2,066-token cold miss has a median TTFT of **54.99 ms** (p99 56.62 ms); with 2,000 tokens cached, median TTFT is **5.04 ms** (p99 5.36 ms). Based on this, I set the TTFT SLO to **100 ms**—idle cold-miss TTFT plus ~80% headroom—following the same logic as Buoyant's "idle miss TTFT + padding," though the absolute values are obviously incomparable. The SLO was fixed in the defaults before running the main benchmark.
 
-**这些数字只用来比较路由策略之间的相对差别，不代表任何真实 GPU 的 TTFT。** 真实 vLLM 有 chunked prefill、prefill 与 decode 混批、显存驱逐、调度器优先级，prefill 代价也不是线性的（Kinference 自己就用了二次项）。
+**These numbers exist solely to compare routing policies relative to one another; they do not represent real GPU TTFT.** Real vLLM has chunked prefill, mixed prefill/decode batching, VRAM eviction, and scheduler priorities, and real prefill cost is nonlinear (Kinference itself uses a quadratic term).
 
-### 5.2 四种路由策略
+### 5.2 Four Routing Policies
 
-| 策略     | 选择规则                                                                                           |
-| -------- | -------------------------------------------------------------------------------------------------- |
-| `rr`     | 全局计数器轮询                                                                                     |
-| `least`  | 在途请求最少；平局随机                                                                             |
-| `prefix` | 路由表中匹配前缀最长；**完全不看负载**；平局取在途最少，再随机                                     |
-| `kv`     | 最小化 `未命中 token × 0.025 ms + 在途请求数 × 12.5 ms`；0.5 ms 内视为平局，平局取在途最少，再随机 |
+| Policy   | Selection Rule                                                                                                                      |
+| -------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `rr`     | Global counter round-robin                                                                                                          |
+| `least`  | Fewest in-flight requests; random tie-break                                                                                         |
+| `prefix` | Longest matched prefix in the routing table; **ignores load completely**; ties broken by fewest in-flight, then random              |
+| `kv`     | Minimizes `uncached_tokens × 0.025 ms + inflight × 12.5 ms`; within 0.5 ms treated as tied, broken by fewest in-flight, then random |
 
-`kv` 的 0.025 ms/token 与 mock 的 prefill 斜率相同，等于路由器「完美校准」；12.5 ms 取的是「一次 decode 约 50 ms ÷ 4 个槽位」，表示每多一个在途请求大约多等的时间。这比 Kinference 的预测器简单得多：没有 base、没有二次项、没有按进度折算在途 prefill，也没有 top-K 和复制覆盖。
+`kv`'s 0.025 ms/token matches the mock's exact prefill slope—effectively a "perfectly calibrated" router. The 12.5 ms per in-flight request comes from ~50 ms decode ÷ 4 slots, approximating the wait added by each extra in-flight request. This is far simpler than Kinference's predictor: no base intercept, no quadratic term, no progress-discounted in-flight prefill, and no top-K or replication override.
 
-路由表默认是 **shadow 模式**：派发时就把整条前缀记到目标 worker 名下（LRU，容量与 worker 相同），相当于 Kinference 的 dispatched 前缀补偿，但没有接 KV 事件。第 7.4 节的 events 模式改为只根据 worker 回传的 stored/removed 事件更新。
+The routing table defaults to **shadow mode**: on dispatch, the router immediately records the full prefix under the chosen worker (an LRU with the same capacity as the worker), analogous to Kinference's dispatched-prefix credit but without KV events. The events mode in Section 7.4 switches to updating strictly from stored/removed events sent back by workers.
 
-### 5.3 三种负载与测量口径
+### 5.3 Three Workloads and Measurement Definitions
 
-| 负载      | 形状                                                                                                        | 每请求输出 |
-| --------- | ----------------------------------------------------------------------------------------------------------- | ---------- |
-| shared    | 32 个 2,000 token 的 system prompt 均匀随机选一 + 64 个独有 token                                           | 32         |
-| multiturn | 每个客户端连续对话 8 轮：首轮 1,000 token 独有内容，此后每轮追加上一轮回复 + 100 个新 token；8 轮后换新对话 | 32         |
-| hot       | 同 shared 的 32 个前缀，但 **60% 请求用前缀 0、20% 用前缀 1**，其余 20% 均匀分给另外 30 个                  | 32         |
+| Workload  | Shape                                                                                                                                               | Output / Req |
+| --------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
+| shared    | Uniformly picks 1 of 32 system prompts (2,000 tokens each) + 64 unique tokens                                                                       | 32           |
+| multiturn | Each client runs 8-turn conversations: 1,000 unique tokens on turn 1, appending the prior reply + 100 new tokens each turn; resets after turn 8     | 32           |
+| hot       | Same 32 prefixes as `shared`, but **60% of requests use prefix 0, 20% use prefix 1**, and the remaining 20% are split uniformly across the other 30 | 32           |
 
-32 个前缀约 4,000 个 block，大于单 worker 的 2,500 但小于 2 个或 4 个 worker 的总和——这是故意的：它让「复制到每张卡」放不下，而「分区」放得下。
+The 32 prefixes occupy ~4,000 blocks—more than a single worker's 2,500-block capacity, yet smaller than the aggregate capacity of 2 or 4 workers. That sizing is deliberate: replicating everything onto every GPU does not fit, whereas partitioning does.
 
-每次运行：闭环，**每个 worker 8 个客户端**（2 worker = 16，4 worker = 32），4 s 预热 + 15 s 测量；只统计在测量窗口内**开始**的请求；每个配置 3 次重复，偶数轮反转策略顺序。
+Each run is closed-loop with **8 clients per worker** (16 clients for 2 workers, 32 for 4 workers), 4 s warmup + 15 s measurement. Only requests that **start** inside the measurement window are counted. Every configuration is repeated 3 times, reversing policy order on even repetitions.
 
-| 指标                       | 定义                                                                                                                                                                                  |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| req/s                      | 测量窗口内开始且成功的请求数 / 15 s                                                                                                                                                   |
-| goodput/s                  | 测量窗口内开始、HTTP 200 且 TTFT ≤ 100 ms 的请求数 / **固定 15 s 墙钟**（不是请求时长之和，也不按提交完成时刻重开窗口）。失败请求不计入分子；本次全部 `err=0`，因此与「成功子集」一致 |
-| SLO %                      | 同上分子 / 测量窗口内开始的全部样本数（含非 200）；本次无失败，等价于成功请求中满足 SLO 的比例                                                                                        |
-| p50 / p99                  | 本轮全部成功请求 TTFT 的 nearest-rank 分位数                                                                                                                                          |
-| hit %                      | Σ worker 报告的 `cached_tokens` / Σ `prompt_tokens`（token 加权）                                                                                                                     |
-| overpredict %              | 路由器预测的缓存 token 数 **大于** worker 实际报告值的请求占比                                                                                                                        |
-| max share / avg q / peak q | 份额 = 该 worker 上成功请求数 / 本轮成功总数（仅 200）；max share 取各 worker 份额的最大值。avg q / peak q 为各 worker 等待队列时间平均值与峰值中的最大者                             |
+| Metric                     | Definition                                                                                                                                                                                                                                                                                 |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| req/s                      | Successful requests started inside the measurement window / 15 s                                                                                                                                                                                                                           |
+| goodput/s                  | Requests started inside the measurement window with HTTP 200 and TTFT ≤ 100 ms / **fixed 15 s wall clock** (not summed request duration, nor windowed by completion time). Failed requests are excluded from the numerator; every run here had `err=0`, so this matches the success subset |
+| SLO %                      | Same numerator / all samples started in the measurement window (including non-200); with zero errors here, this equals the share of successful requests meeting SLO                                                                                                                        |
+| p50 / p99                  | Nearest-rank TTFT percentiles across all successful requests in the run                                                                                                                                                                                                                    |
+| hit %                      | Σ worker-reported `cached_tokens` / Σ `prompt_tokens` (token-weighted)                                                                                                                                                                                                                     |
+| overpredict %              | Share of requests where the router's predicted cached tokens **exceeded** what the worker actually reported                                                                                                                                                                                |
+| max share / avg q / peak q | Share = successful requests on that worker / total successes in the run (200s only); max share is the maximum across workers. avg q / peak q are the max across workers of their time-averaged and peak waiting queues                                                                     |
 
-汇总表每列分别取 3 次的中位数，因此同一行的各列不一定来自同一次运行。
+Each column in the summary tables takes the median across 3 repetitions independently, so cells on the same row do not necessarily come from the same single run.
 
 ---
 
-## 6. 关键代码
+## 6. Key Code
 
-### 6.1 链式 block 哈希与 LRU（`tokens.go`）
+### 6.1 Chained Block Hashing and LRU (`tokens.go`)
 
 ```go
 // BlockHashes returns one hash per FULL block. Each hash chains the previous
@@ -449,9 +449,9 @@ func (c *BlockLRU) Insert(hs []uint64) (evicted []uint64) {
 }
 ```
 
-LRU 写入方向是我踩到的第一个坑：若按从头到尾顺序 touch，前缀的第一个 block 反而最「旧」，最先被驱逐，而它一旦被驱逐，后面全部链式哈希都作废。
+LRU insertion direction was the first bug I hit: if you touch blocks head-to-tail, the very first block of the prefix ends up the _oldest_ and gets evicted first—and once block 0 is gone, every chained hash behind it becomes useless.
 
-### 6.2 mock worker 的 prefill（`backend.go`）
+### 6.2 Mock Worker Prefill (`backend.go`)
 
 ```go
 	// Admission: bounded waiting queue, then a running slot.
@@ -482,9 +482,9 @@ LRU 写入方向是我踩到的第一个坑：若按从头到尾顺序 touch，�
 	}
 ```
 
-之后逐 token 写出 SSE chunk 并 `Flush`，最后一个 chunk 带 `usage.prompt_tokens_details.cached_tokens`，然后 `data: [DONE]`。命中是在**真正开始 prefill 时**判定的，不是到达时——排队期间缓存可能已经被别的请求填上或驱逐。
+After prefill, the worker streams SSE chunks token by token with `Flush`, attaches `usage.prompt_tokens_details.cached_tokens` to the final chunk, and ends with `data: [DONE]`. Cache hits are evaluated **when prefill actually begins**, not on request arrival—while a request waits in the queue, other requests may populate or evict cache blocks.
 
-### 6.3 路由打分（`router.go`）
+### 6.3 Router Scoring (`router.go`)
 
 ```go
 func (r *Router) pick(nTok int, hs []uint64) (int, int) {
@@ -514,13 +514,13 @@ func (r *Router) pick(nTok int, hs []uint64) (int, int) {
 }
 ```
 
-`ServeHTTP` 在同一把锁里完成 `pick`、`inflight[i]++` 和 shadow 表写入，然后转发并逐块 `Flush` 流式响应，结束时 `inflight[i]--`。在途数在整个请求结束时才释放（Kinference 在首 token 回报时释放），因为 mock 的槽位要占到 decode 结束。
+Under a single mutex, `ServeHTTP` runs `pick`, increments `inflight[i]`, and updates the shadow table; it then forwards the request, flushes each streamed chunk, and decrements `inflight[i]` on completion. In-flight count is held until the full request finishes (whereas Kinference releases it at first token) because the mock holds a concurrency slot through the end of decode.
 
-以 2,066 token 的 shared 请求为例：在已缓存 2,000 token 的 worker 上得分约 `66 × 0.025 + inflight × 12.5`，冷 worker 约 `51.65 + inflight × 12.5`。也就是说，**热 worker 要比冷 worker 多约 4 个在途请求，`kv` 才会把这个前缀溢出到别处**；溢出之后冷 worker 也被记上这条前缀，热门前缀就有了第二份副本。
+Take a 2,066-token `shared` request as an example: on a worker with 2,000 tokens cached, the score is roughly `66 × 0.025 + inflight × 12.5`; on a cold worker, it is `51.65 + inflight × 12.5`. In other words, **once the hot worker has about 4 more in-flight requests than a cold worker, `kv` spills the prefix over**; after that spill, the cold worker also records the prefix, giving the hot prefix a second warm copy.
 
-### 6.4 测试与构建
+### 6.4 Tests and Running the Suite
 
-`lab_test.go` 覆盖：共享前缀的块哈希相同、分叉后不同、同内容不同位置哈希不同；LRU 不先驱逐头部；匹配在第一个缺失处停止；`prefix` 策略在在途 100 时仍坚持热 worker、`kv` 在在途 1 时留下而在途 3 时溢出、`rr` 交替；渲染模板不同时所有块哈希都不同。
+`lab_test.go` verifies: shared prefixes produce identical block hashes and diverge after branching; identical content at different positions hashes differently; LRU does not evict head blocks first; prefix matching stops at the first missing block; `prefix` sticks to a hot worker even at 100 in-flight, `kv` stays at 1 in-flight and spills at 3, and `rr` alternates; and different chat templates produce completely different block hashes from block 0.
 
 ```bash
 cd labs/kv-router
@@ -529,29 +529,29 @@ go test -v ./... && go test -race ./... && go vet ./...
 python3 summarize.py
 ```
 
-5 个测试全部通过，`go test -race` 与 `go vet` 也通过（见 `verification.txt`）。全量运行约半小时。
+All 5 tests pass, along with `go test -race` and `go vet` (see `verification.txt`). The full suite takes about half an hour.
 
 ---
 
-## 7. 实际运行结果
+## 7. Benchmark Results
 
-### 7.1 环境
+### 7.1 Environment
 
-运行时间 **2026-11-08 21:19–21:51 PST（America/Los_Angeles）**。共享虚拟机，负载可能变化，不是独占硬件。
+Executed **2026-11-08 21:19–21:51 PST (America/Los_Angeles)** on a shared VM whose background load can fluctuate—not dedicated hardware.
 
-| 项目     | 实际环境                                                                                       |
-| -------- | ---------------------------------------------------------------------------------------------- |
-| OS / CPU | Linux 6.12.94+ x86_64，8 个逻辑 CPU，`Intel(R) Xeon(R) Processor`                              |
-| 内存     | 15 GiB，记录时 available 约 2.6 GiB                                                            |
-| Go       | go1.27.3 linux/amd64，`GOMAXPROCS=8`                                                           |
-| 规模     | 主实验 3 负载 × 2 与 4 worker × 4 策略 × 3 次 = 72 轮；坑位实验 2 负载 × 5 变体 × 3 次 = 30 轮 |
-| 结果     | 所有轮次 `err=0`，没有 429                                                                     |
+| Item     | Actual Environment                                                                                                         |
+| -------- | -------------------------------------------------------------------------------------------------------------------------- |
+| OS / CPU | Linux 6.12.94+ x86_64, 8 logical CPUs, `Intel(R) Xeon(R) Processor`                                                        |
+| Memory   | 15 GiB, ~2.6 GiB available when recorded                                                                                   |
+| Go       | go1.27.3 linux/amd64, `GOMAXPROCS=8`                                                                                       |
+| Scale    | Main: 3 workloads × (2 & 4 workers) × 4 policies × 3 reps = 72 runs; Pitfalls: 2 workloads × 5 variants × 3 reps = 30 runs |
+| Errors   | `err=0` across all runs, zero HTTP 429s                                                                                    |
 
-正式运行前另跑过一次 6 s 测量窗口的单次冒烟（4 worker），用于确认程序工作，**未保存、不计入统计**。
+Before the formal run, I did one 6 s smoke test (4 workers) to verify the harness worked; it was **not saved and is excluded from all numbers**.
 
-### 7.2 主实验汇总（3 次中位数）
+### 7.2 Main Benchmark Summary (Median of 3 Reps)
 
-| 负载      |   N | 策略   |  req/s | goodput/s | SLO % | p50 ms | p99 ms | hit % | max share % | max avg q | max peak q |
+| Workload  |   N | Policy |  req/s | goodput/s | SLO % | p50 ms | p99 ms | hit % | max share % | max avg q | max peak q |
 | --------- | --: | ------ | -----: | --------: | ----: | -----: | -----: | ----: | ----------: | --------: | ---------: |
 | shared    |   2 | rr     |  66.33 |     14.60 | 22.01 | 165.65 | 370.36 | 59.00 |       50.05 |      5.06 |         10 |
 | shared    |   2 | least  |  66.27 |      5.07 |  7.63 | 172.97 | 296.72 | 58.57 |       50.10 |      3.93 |          4 |
@@ -578,28 +578,28 @@ python3 summarize.py
 | hot       |   4 | prefix |  91.73 |     36.87 | 40.19 | 441.53 | 517.92 | 96.74 |       59.81 |     24.75 |         28 |
 | hot       |   4 | kv     | 225.60 |    217.60 | 96.45 |  74.74 | 117.06 | 96.66 |       25.06 |      4.05 |          7 |
 
-几组对比（都取上表中位数）：
+Key comparisons (all using medians from the table above):
 
-- **shared，4 worker**：`kv` goodput 195.73/s，是 `rr`（44.87）的 4.36×、`prefix`（130.27）的 1.50×；`least` 只有 10.13。`kv` 与 `prefix` 命中率几乎一样（96.04% vs 96.81%），差别在 p99：131.31 ms 对 352.88 ms。这些都是**同一闭环并发**（每 worker 8 客户端）、同一 mock 参数下的策略对比，不是开环到达过程，也不能外推真实 vLLM / Kinference。
-- **multiturn，4 worker**：`kv` 168.67/s 与 `prefix` 166.73/s 在重复间波动范围内，`rr` 54.67/s。命中率上限约 83%，因为每段对话首轮 1,000 token 和每轮新增内容都必然未命中。
-- **hot，4 worker**：`prefix` 是**命中率最高之一（96.74%）却最差的策略**：goodput 36.87/s，p99 517.92 ms，还不到 `kv`（217.60/s，p99 117.06 ms）的 1/5，也明显低于 `rr`（113.87/s）。
-- **2 worker** 时差距都更小。shared 下 `kv` 62.07 vs `prefix` 58.20；`kv` 的命中率反而低（90.05% vs 96.72%），它用一部分命中换来了均衡，p99 从 209.50 降到 183.43 ms。
+- **shared, 4 workers**: `kv` achieves 195.73 goodput/s—4.36× `rr` (44.87) and 1.50× `prefix` (130.27), while `least` sits at just 10.13. `kv` and `prefix` have nearly identical hit rates (96.04% vs. 96.81%); the gap is in p99: 131.31 ms vs. 352.88 ms. Remember these are comparisons under **the same closed-loop concurrency** (8 clients per worker) and the same mock parameters—not open-loop arrivals, and not extrapolatable to real vLLM / Kinference.
+- **multiturn, 4 workers**: `kv` (168.67/s) and `prefix` (166.73/s) are within run-to-run noise, while `rr` is 54.67/s. The hit-rate ceiling is ~83% because each conversation's initial 1,000 tokens and every turn's new tokens are unavoidable misses.
+- **hot, 4 workers**: `prefix` posts **one of the highest hit rates (96.74%) yet performs worst overall**: 36.87 goodput/s and 517.92 ms p99—less than 1/5 of `kv` (217.60/s, 117.06 ms p99) and well below `rr` (113.87/s).
+- **2 workers**: gaps narrow across the board. On `shared`, `kv` gets 62.07 vs. `prefix`'s 58.20; `kv` actually has a _lower_ hit rate (90.05% vs. 96.72%), trading some cache hits for better balance and cutting p99 from 209.50 ms down to 183.43 ms.
 
-### 7.3 热点负载：逐 worker 看 `prefix` 怎样把一张卡压垮
+### 7.3 Hot Workload: Per-Worker Breakdown of How `prefix` Crushes One GPU
 
-hot / 4 worker / 第 1 次重复，各 worker 的请求份额、等待队列时间平均值与峰值、该 worker 上请求的 p99 TTFT：
+For `hot` / 4 workers / repetition 1, here is each worker's request share, time-averaged waiting queue, peak waiting queue, and per-worker p99 TTFT:
 
-| 策略     | w0                               | w1                     | w2                          | w3                    |
-| -------- | -------------------------------- | ---------------------- | --------------------------- | --------------------- |
-| `rr`     | 25.0%，q̄ 10.60，峰 18，p99 433.8 | 25.0%，2.94，10，214.6 | 25.0%，1.53，7，172.0       | 25.0%，1.07，7，145.4 |
-| `prefix` | 8.2%，0.00，1，6.0               | 24.5%，0.06，4，66.6   | **58.4%，24.53，28，520.7** | 8.9%，0.00，1，32.9   |
-| `kv`     | 24.9%，3.88，7，119.5            | 25.1%，3.82，6，92.7   | 25.1%，4.19，6，123.7       | 25.0%，3.87，6，114.5 |
+| Policy   | w0                                 | w1                     | w2                          | w3                    |
+| -------- | ---------------------------------- | ---------------------- | --------------------------- | --------------------- |
+| `rr`     | 25.0%, q̄ 10.60, peak 18, p99 433.8 | 25.0%, 2.94, 10, 214.6 | 25.0%, 1.53, 7, 172.0       | 25.0%, 1.07, 7, 145.4 |
+| `prefix` | 8.2%, 0.00, 1, 6.0                 | 24.5%, 0.06, 4, 66.6   | **58.4%, 24.53, 28, 520.7** | 8.9%, 0.00, 1, 32.9   |
+| `kv`     | 24.9%, 3.88, 7, 119.5              | 25.1%, 3.82, 6, 92.7   | 25.1%, 4.19, 6, 123.7       | 25.0%, 3.87, 6, 114.5 |
 
-`prefix` 把 60% 流量的热门前缀固定在 w2 上：等待队列长期约 24.5，峰值 28；另外三个 worker 几乎空闲，其中 w0 的 p99 只有 6.0 ms。3 次重复中热 worker 的份额分别是 58.4%、59.8%、61.6%，即热门前缀本身的流量比例。因为是闭环（共 32 个客户端），队列上限被客户端数封顶；**开环到达时它会无界增长**，这里的 517.92 ms 反而是乐观的。
+`prefix` pins the 60%-traffic hot prefix onto `w2`: its waiting queue hovers around 24.5 and peaks at 28, while the other three workers sit nearly idle (`w0` has a 6.0 ms p99). Across the 3 repetitions, the hot worker's traffic share is 58.4%, 59.8%, and 61.6%—matching the hot prefix's own traffic share. Because this is a closed loop of 32 clients, the queue is capped by client count; **under open-loop arrivals it would grow without bound**, so 517.92 ms is actually optimistic.
 
-`kv` 下 4 个 worker 份额都在 25% ± 0.2%，平均等待都约 4——在途差超过 4 个请求后热门前缀就被复制出去，此后它在两张以上的卡上都是热的，命中率仍有 96.66%。`rr` 份额虽然均等，平均队列却在 1.07 到 10.60 之间：份额均等不等于工作量均等，未命中的请求要多占约 50 ms 的串行 prefill。
+Under `kv`, all four workers stay within 25% ± 0.2% share with an average queue of ~4: once the in-flight delta exceeds 4 requests, the hot prefix spills onto another worker, stays warm on two or more GPUs from then on, and keeps a 96.66% hit rate. Under `rr`, shares are equal, yet average queues range from 1.07 to 10.60: equal request share is not equal work, because cache misses consume an extra ~50 ms of serial prefill.
 
-全部 9 行原始输出（`policy,rep,req_s,goodput_s,p99_ms,hit_pct | per-backend`）：
+All 9 raw output lines (`policy,rep,req_s,goodput_s,p99_ms,hit_pct | per-backend`):
 
 ```text
 rr,1,187.27,113.87,388.68,87.10 | b0:share=25.0%,avgq=10.60,peakq=18,p99=433.8 b1:share=25.0%,avgq=2.94,peakq=10,p99=214.6 b2:share=25.0%,avgq=1.53,peakq=7,p99=172.0 b3:share=25.0%,avgq=1.07,peakq=7,p99=145.4
@@ -613,96 +613,96 @@ prefix,3,89.13,34.27,518.49,96.52 | b0:share=22.8%,avgq=0.01,peakq=2,p99=21.3 b1
 kv,3,226.07,218.27,117.06,96.63 | b0:share=25.1%,avgq=3.95,peakq=6,p99=107.6 b1:share=24.8%,avgq=3.81,peakq=7,p99=128.8 b2:share=25.0%,avgq=4.03,peakq=7,p99=117.4 b3:share=25.1%,avgq=3.95,peakq=7,p99=107.9
 ```
 
-### 7.4 坑位实验：表陈旧、事件延迟、分词不一致
+### 7.4 Pitfall Experiments: Stale Tables, Event Delay, and Tokenization Mismatch
 
-都是 4 worker、`kv` 策略、3 次中位数：
+All runs use 4 workers, the `kv` policy, and the median of 3 repetitions:
 
-| 负载   | 变体                    |  req/s | goodput/s | SLO % | p50 ms | p99 ms | hit % | overpredict % |
-| ------ | ----------------------- | -----: | --------: | ----: | -----: | -----: | ----: | ------------: |
-| shared | `kv-shadow`             | 223.67 |    200.33 | 89.54 |  74.82 | 128.25 | 96.17 |          0.00 |
-| shared | `kv-events`             | 224.20 |    203.00 | 90.70 |  74.79 | 128.62 | 96.11 |          0.36 |
-| shared | `kv-events-delay200ms`  | 225.40 |    202.73 | 89.41 |  74.39 | 130.04 | 95.85 |          0.92 |
-| shared | `kv-events-tokmismatch` | 130.80 |     10.67 |  8.21 | 173.62 | 317.17 | 56.37 |          0.00 |
-| shared | `kv-shadow-table4x`     | 216.93 |    178.73 | 82.39 |  75.73 | 156.77 | 94.53 |          2.70 |
-| hot    | `kv-shadow`             | 227.13 |    216.33 | 95.31 |  74.19 | 118.42 | 96.69 |          0.00 |
-| hot    | `kv-events`             | 225.67 |    218.20 | 96.69 |  74.76 | 115.95 | 96.75 |          0.00 |
-| hot    | `kv-events-delay200ms`  | 228.87 |    221.13 | 97.05 |  73.84 | 111.69 | 96.73 |          0.09 |
-| hot    | `kv-events-tokmismatch` | 192.53 |    111.67 | 58.00 |  77.75 | 178.78 | 87.07 |          0.00 |
-| hot    | `kv-shadow-table4x`     | 225.33 |    213.80 | 94.88 |  74.65 | 124.01 | 96.57 |          0.21 |
+| Workload | Variant                 |  req/s | goodput/s | SLO % | p50 ms | p99 ms | hit % | overpredict % |
+| -------- | ----------------------- | -----: | --------: | ----: | -----: | -----: | ----: | ------------: |
+| shared   | `kv-shadow`             | 223.67 |    200.33 | 89.54 |  74.82 | 128.25 | 96.17 |          0.00 |
+| shared   | `kv-events`             | 224.20 |    203.00 | 90.70 |  74.79 | 128.62 | 96.11 |          0.36 |
+| shared   | `kv-events-delay200ms`  | 225.40 |    202.73 | 89.41 |  74.39 | 130.04 | 95.85 |          0.92 |
+| shared   | `kv-events-tokmismatch` | 130.80 |     10.67 |  8.21 | 173.62 | 317.17 | 56.37 |          0.00 |
+| shared   | `kv-shadow-table4x`     | 216.93 |    178.73 | 82.39 |  75.73 | 156.77 | 94.53 |          2.70 |
+| hot      | `kv-shadow`             | 227.13 |    216.33 | 95.31 |  74.19 | 118.42 | 96.69 |          0.00 |
+| hot      | `kv-events`             | 225.67 |    218.20 | 96.69 |  74.76 | 115.95 | 96.75 |          0.00 |
+| hot      | `kv-events-delay200ms`  | 228.87 |    221.13 | 97.05 |  73.84 | 111.69 | 96.73 |          0.09 |
+| hot      | `kv-events-tokmismatch` | 192.53 |    111.67 | 58.00 |  77.75 | 178.78 | 87.07 |          0.00 |
+| hot      | `kv-shadow-table4x`     | 225.33 |    213.80 | 94.88 |  74.65 | 124.01 | 96.57 |          0.21 |
 
-变体含义：
+What each variant does:
 
-| 变体                    | 路由表怎样更新                                                                                                                                                                                                                                     |
-| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `kv-shadow`             | 与主实验相同：派发时就记账（这一组是单独重跑的对照）                                                                                                                                                                                               |
-| `kv-events`             | 只根据 worker 回传的 stored/removed 事件更新，**没有**派发时的预先记账                                                                                                                                                                             |
-| `kv-events-delay200ms`  | 同上，但每个事件晚 200 ms 生效                                                                                                                                                                                                                     |
-| `kv-events-tokmismatch` | 事件模式，且路由器用另一套聊天模板渲染（`<s> [role]` 而不是 `<\|role\|>`），worker 仍用默认模板。两边切出的 token 序列从第一个 block 起就不同，因此事件表里的哈希与路由器查询哈希永不匹配——**模拟的是路由器与引擎分词/模板不一致**，不是随机改哈希 |
-| `kv-shadow-table4x`     | shadow 模式，但路由表容量设为 worker 实际容量的 4 倍：路由器以为已被驱逐的块还在                                                                                                                                                                   |
+| Variant                 | How the Routing Table Updates                                                                                                                                                                                                                                                                                                                     |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kv-shadow`             | Same as the main benchmark: records on dispatch (re-run separately as the control for this suite)                                                                                                                                                                                                                                                 |
+| `kv-events`             | Updates strictly from stored/removed events emitted by workers, with **no** speculative recording at dispatch                                                                                                                                                                                                                                     |
+| `kv-events-delay200ms`  | Same as above, but every event takes effect 200 ms late                                                                                                                                                                                                                                                                                           |
+| `kv-events-tokmismatch` | Events mode, but the router renders with a different chat template (`<s> [role]` instead of `<\|role\|>`) while workers keep the default template. Token streams differ from block 0, so hashes in the event table never match router lookup hashes—**simulating tokenizer/template drift between router and engine**, not random hash corruption |
+| `kv-shadow-table4x`     | Shadow mode, but the routing table capacity is set to 4× actual worker capacity: the router believes evicted blocks are still cached                                                                                                                                                                                                              |
 
-**分词/模板不一致是最致命的。** shared 下 goodput 从 200.33/s 跌到 10.67/s，命中率 56.37%——和主实验里不看前缀的 `least`（10.13/s，57.96%）几乎一样。原因很直接：第一个 block 的哈希就不同，后面整条链全部不同，路由器在事件表里永远查不到任何匹配，所有 worker 的「未命中 token」都相同，打分只剩在途项，于是退化成最少在途。没有报错、也没有 overpredict（预测命中恒为 0），**只有命中率悄悄掉下去**。值得注意的是，如果路由表是 shadow 模式（用路由器自己的哈希记账），同样的模板差异不会显现，因为路由器与自己是一致的；只有当索引来自引擎事件——这正是 Kinference 的做法——两边的分词必须逐 token 一致。Kinference 为此默认用 vLLM 的 `/render` 分词，`TokenizeMode` 的文档要求先跑 `compare` 观察 `kinference_tokenize_compare_total{result="divergence"}` 保持为零，再切 `local`，并写明「otherwise prefix-cache routing is silently wrong」。
+**Tokenization/template mismatch is the most lethal failure mode.** On `shared`, goodput collapses from 200.33/s to 10.67/s and hit rate drops to 56.37%—virtually identical to prefix-blind `least` in the main benchmark (10.13/s, 57.96%). The reason is straightforward: block 0 hashes differently, which breaks the entire hash chain, so the router never finds a single match in the event table. Every worker gets the same uncached-token count, leaving only the in-flight term, and routing quietly degrades to least-in-flight. There are no errors and zero overpredictions (predicted hits are always 0)—**hit rate just silently falls off a cliff**. Notice that in shadow mode (where the router indexes its own hashes), the exact same template mismatch would remain invisible because the router agrees with itself; only when the index comes from engine events—which is how Kinference works—must tokenization match token-for-token. That is why Kinference defaults to vLLM's `/render` endpoint, and why `TokenizeMode` docs tell you to run `compare` first and verify `kinference_tokenize_compare_total{result="divergence"}` stays at zero before switching to `local`, warning bluntly: "otherwise prefix-cache routing is silently wrong."
 
-**路由表比实际缓存「乐观」会有代价，但温和。** 表容量 4× 时 shared 的 goodput 从 200.33 降到 178.73/s（−10.8%），p99 从 128.25 升到 156.77 ms，2.70% 的请求被预测命中但实际没命中。hot 下几乎无影响（213.80 vs 216.33），因为热门前缀一直被访问，不会被驱逐。shadow 模式的根本问题是它从不知道真实驱逐；Kinference 订阅 KV 事件并在序号空洞时 replay，就是为了避免这种漂移。
+**An overly optimistic routing table hurts, though modestly.** At 4× table capacity, `shared` goodput falls from 200.33 to 178.73/s (−10.8%), p99 climbs from 128.25 to 156.77 ms, and 2.70% of requests are predicted as hits that turn out to miss. `hot` is barely affected (213.80 vs. 216.33) because hot prefixes are touched constantly and never get evicted. The structural flaw of shadow mode is that it never observes real evictions; Kinference subscribes to KV events and replays on sequence gaps specifically to prevent this drift.
 
-**事件延迟和缺少预先记账，在这组负载里几乎没有影响**（200 ms 延迟下 goodput 202.73 vs 203.00，overpredict 0.92%）。这不是说它们不重要，而是本实验的 32 个前缀是固定的，在 4 s 预热期就已分布好，测量窗口里没有「新前缀突然到来」的时刻。真正暴露问题的是冷启动或新前缀的突发：在事件到达前，同一前缀的一串请求在所有 worker 上都显示未命中，会被打散到多张卡上各算一遍。Kinference 的 dispatched 前缀记账和 `compute_layered_overlap` 针对的就是这个窗口。**我没有构造这种突发负载，所以没有数据支撑它的量级。**
-
----
-
-## 8. 怎样解释这组结果，才不把 mock 写成宣传
-
-### 8.1 命中率不是目标函数
-
-hot 负载最清楚地说明了这一点：`prefix` 的命中率 96.74%，与 `kv` 的 96.66% 几乎相同，goodput 却只有后者的 1/5.9。缓存亲和省下的是 prefill，但 TTFT 还包括排队；只有把两者折算成同一单位（Kinference 用的是预测毫秒数），路由器才能判断「在热卡上排队」与「去冷卡上重算」哪个更便宜。反过来，2 worker 的 shared 里 `kv` 主动放弃了约 7 个百分点的命中率，换来更低的 p99。
-
-### 8.2 为什么 `least` 在 shared 上甚至比 `rr` 差
-
-`least` 和 `rr` 一样不看前缀，命中率都约 58%：每个 worker 都要为全部 32 个前缀（约 4,000 block）腾 2,500 block 的空间。`least` 的 goodput 却只有 `rr` 的约 1/4（4 worker：10.13 vs 44.87）到 1/3（2 worker：5.07 vs 14.60）。从队列数据看，`least` 让每个 worker 恒定保持约 3.93 个等待（闭环下 8 个客户端对 4 个槽位），TTFT 中位约 172 ms，几乎全部落在 100 ms SLO 之外；`rr` 的队列在 worker 之间更不均匀，部分请求落到短队列上。**这是我根据队列统计的推测，没有做逐请求归因。**
-
-### 8.3 p50 在 75 ms 附近，是闭环并发的选择造成的
-
-即使命中率 96%，`kv` 的 p50 仍约 75 ms，远高于空闲时的 5 ms：每个 worker 8 个客户端、4 个槽位，稳态下约 4 个请求在等槽位，而槽位要被 decode 占用约 46.5 ms。本文只测了这一个并发水平，没有像 Buoyant 那样做并发扫描；换一个并发，各策略的差距和排序都可能改变。
-
-### 8.4 为什么这些数字不能与 Kinference 的 95% / 7.4× 对比
-
-| 维度         | Buoyant 基准                               | 本文 mock                                |
-| ------------ | ------------------------------------------ | ---------------------------------------- |
-| 推理引擎     | vLLM 0.31.0，Qwen-3.8-27B-FP8，L40S        | Go `time.Sleep`，无模型                  |
-| prefill 代价 | 真实 GPU，16k token 未命中约 6.7 s         | 2 ms + 25 µs/token，线性，单 worker 串行 |
-| decode       | 与 prefill 共享 GPU、互相干扰              | 1.5 ms/token，彼此独立                   |
-| 对照组       | kube-proxy 按连接随机                      | 进程内轮询 / 最少在途 / 只看前缀         |
-| 路由器       | 完整预测器 + 在途建模 + KV 事件 + 复制覆盖 | 两项线性打分 + shadow 表                 |
-| 负载         | 16k / 8k token，开环与闭环并发扫描         | 2k / 1k token，单一闭环并发              |
-| 统计         | 3 次试验，配对分层 bootstrap 置信区间      | 3 次中位数，无置信区间                   |
-
-本实验能说明的只有：在同一个 mock 下，四种策略之间的相对关系，以及几种失效方式的方向。比值看起来与官方接近或不接近，都不说明任何问题。
-
-### 8.5 其他没有做的事
-
-- 没有异构 worker（不同 GPU、不同模型、不同 block size），而这正是 Kinference 按 pool 分组、按 profile 调参的原因。
-- 没有实现 Kinference 的二次 prefill 项、按进度折算的在途 prefill、帐篷形 running 惩罚、top-K、`cache_replication_override`；`kv` 的热前缀「复制」只是打分溢出的副作用。
-- 没有 worker 故障、重启（Kinference 中等于缓存清空的新 worker）、扩缩容。
-- 没有实现 InferencePolicy，也没有部署 Kinference 本身。
+**Event delay and missing dispatch credit barely register in this workload** (at 200 ms delay, goodput is 202.73 vs. 203.00, with 0.92% overpredict). That does not mean they don't matter—it means our 32 prefixes are fixed and already warmed up during the 4 s warmup, so the measurement window contains no sudden arrival of brand-new prefixes. What actually exposes that gap is cold start or bursts of new prefixes: before the first KV event arrives, a volley of requests sharing a new prefix looks like a miss on every worker and gets sprayed across multiple GPUs, recomputing the same prefix everywhere. Kinference's dispatched-prefix tracking and `compute_layered_overlap` target that exact window. **I did not construct a bursty new-prefix workload, so I have no data quantifying its magnitude.**
 
 ---
 
-## 9. 我的看法
+## 8. How to Interpret These Results Without Turning a Mock into Marketing
 
-1. **KV 感知路由真正的抽象是「把缓存命中折算成时间」，而不是「找最长前缀」。** Kinference 的 `predicted_wait_ms` 把未命中块数、在途请求剩余 prefill、引擎排队、decode 争用放进同一个毫秒数；我的两项线性打分只保留了最粗的骨架，也已经在热点负载上把 goodput 拉开了约 6 倍。只看前缀的路由器在均匀负载上看起来不错，一遇到热门 system prompt 就会把一张卡压垮——而热门 system prompt 恰恰是生产流量的常态。
+### 8.1 Hit Rate Is Not the Objective Function
 
-2. **最危险的失败是静默的。** 分词或模板不一致不报错，只让命中率回落到随机水平；路由表比真实缓存乐观，只让 p99 慢慢变差。Kinference 默认走引擎的 `/render`、提供 `compare` 模式计数分歧、记录每次预测与实测的偏差，这些「可观测性」设计比打分公式本身更值得抄。
+The `hot` workload makes this crystal clear: `prefix` achieves a 96.74% hit rate—essentially tied with `kv`'s 96.66%—yet delivers only 1/5.9 of `kv`'s goodput. Cache affinity saves prefill time, but TTFT also includes queuing; only by putting both into a common unit (predicted milliseconds in Kinference) can a router weigh "wait in line on a warm GPU" against "recompute on a cold GPU." Conversely, on 2-worker `shared`, `kv` willingly gives up ~7 percentage points of hit rate to buy better balance and a lower p99.
 
-3. **参数要用自己的数据拟合。** 同一个仓库里，代码默认值和 Helm 默认值就差了数量级（例如 `queue_ms_per_entry` 1000 vs 0.2）；我的 `kv` 能赢，部分原因是它的 prefill 斜率与 mock 完全一致。真实集群里预测器的偏差会直接变成错误的路由。
+### 8.2 Why `least` Performs Even Worse Than `rr` on `shared`
 
-4. **policy 层的设计方向是对的，但要按当前代码而不是博客示例来评估。** consider / exclude / select / onEmpty 用分层与默认拒绝表达了「先硬约束、再优化、空了就失败」，这比在路由器里写一堆特例清楚得多。但在 `be2a7ad` 上，请求 tag 还没有任何来源，语义分类器还未实现；PII 隔离这类合规需求今天还不能靠 tag 守卫完成。
+Like `rr`, `least` ignores prefixes and lands at ~58% hit rate: every worker is trying to cram all 32 prefixes (~4,000 blocks) into 2,500 blocks. Yet `least` gets only ~1/4 of `rr`'s goodput at 4 workers (10.13 vs. 44.87) and ~1/3 at 2 workers (5.07 vs. 14.60). Looking at the queue stats, `least` holds every worker tightly around 3.93 waiting requests (8 closed-loop clients competing for 4 slots), pushing median TTFT to ~172 ms—almost every request misses the 100 ms SLO. Under `rr`, queues are more uneven across workers, so a slice of requests still lands on shorter queues and clears the SLO. **This is my hypothesis from aggregate queue metrics; I did not do per-request attribution.**
 
-5. **这个 mock 适合理解机制，不适合给结论。** 若继续做，优先级是：加入新前缀突发的负载，测事件延迟与派发记账的真实影响；做并发扫描；再把 prefill 换成二次模型、让 decode 与 prefill 互相干扰，看策略排序是否稳定。
+### 8.3 A ~75 ms p50 Is an Artifact of Closed-Loop Concurrency
+
+Even at 96% hit rate, `kv`'s p50 hovers near 75 ms—far above the 5 ms idle cache-hit TTFT. With 8 clients per worker and 4 slots, ~4 requests are always waiting for a slot in steady state, and each slot is held for ~46.5 ms of decode. I only tested this single concurrency level instead of sweeping concurrency as Buoyant did; at a different concurrency, both the gaps and the ranking between policies could shift.
+
+### 8.4 Why None of These Numbers Compare to Kinference's 95% / 7.4×
+
+| Dimension    | Buoyant Benchmark                                                   | This Mock                                              |
+| ------------ | ------------------------------------------------------------------- | ------------------------------------------------------ |
+| Engine       | vLLM 0.31.0, Qwen-3.8-27B-FP8, L40S                                 | Go `time.Sleep`, no model                              |
+| Prefill cost | Real GPU, ~6.7 s for a 16k-token miss                               | 2 ms + 25 µs/token, linear, serial per worker          |
+| Decode       | Shares GPU and interferes with prefill                              | 1.5 ms/token, mutually independent                     |
+| Baseline     | kube-proxy random per connection                                    | In-process round-robin / least-in-flight / prefix-only |
+| Router       | Full predictor + in-flight model + KV events + replication override | Two-term linear score + shadow table                   |
+| Workload     | 16k / 8k tokens, open-loop and closed-loop sweeps                   | 2k / 1k tokens, single closed-loop concurrency         |
+| Statistics   | 3 trials, paired stratified bootstrap CIs                           | Median of 3 reps, no confidence intervals              |
+
+All this experiment establishes is the relative behavior of four policies inside the same mock, plus the direction of several failure modes. Whether any ratio looks close to—or far from—the official numbers proves nothing either way.
+
+### 8.5 What Was Left Out
+
+- No heterogeneous workers (different GPUs, models, or block sizes)—which is precisely why Kinference groups by pool and calibrates per profile.
+- None of Kinference's quadratic prefill term, progress-discounted in-flight prefill, tent-shaped running penalty, top-K selection, or `cache_replication_override`; `kv`'s hot-prefix "replication" is purely a side effect of score spillover.
+- No worker failures, restarts (which look like fresh empty-cache workers in Kinference), or autoscaling.
+- No implementation of `InferencePolicy`, and no deployment of Kinference itself.
 
 ---
 
-## 参考
+## 9. My Take
 
-- [vLLM Blog：Introducing Kinference: An Open Source Inference Control Plane for vLLM and Kubernetes（2026-11-04）](https://vllm-project.github.io/2026/11/04/introducing-kinference.html)——95% 中位 TTFT、45% 中位 E2E、7.4× / ≈3.5× goodput 的出处，以及本文引用的三段 InferencePolicy YAML。
-- [Buoyant：Distributed Inference Benchmarks: Kinference vs. Plain Kubernetes（William Morgan，2026-11-04）](https://buoyant.io/blog/distributed-inference-benchmarks-kinference-vs-plain-kubernetes)——实验环境、负载、SLO、置信区间与逐并发容量表；博客「Read more details」链接到这篇。
-- [GitHub：Kinference-AI/kinference](https://github.com/Kinference-AI/kinference)，提交 `be2a7adab327d6f39cded0b3f2b2bf6a7b523f98`（2026-11-06 03:11 PST）——本文阅读的 `README.md`、`ARCHITECTURE.md`、`docs/request-flow.md`、`crates/kinference-router/src/picker.rs`、`crates/kinference-router/src/service/{scoring,lifecycle}.rs`、`crates/kinference-fleet/src/profile.rs`、`crates/kinference-policy/src/engine.rs`、`charts/kinference-crds/templates/kinference.buoyant.io_inferencepolicies.yaml`、`charts/kinference/values.yaml`。
-- [Kinference 文档](https://kinference.ai/docs/)——博客要求以最新文档为准；本文没有引用文档站内容，以仓库代码为准。
-- [本文的 Go mock 实验：`labs/kv-router/`](https://github.com/Lios09/Blog/tree/main/labs/kv-router)——`tokens.go`、`backend.go`、`router.go`、`loadgen.go`、`main.go`、`lab_test.go`、`run.sh`、`summarize.py`；原始数据见 `results.csv`、`pitfalls.csv`、`calibration.txt`、`summary.md`。这些是作者自己的教学代码，不是 Kinference 或 vLLM 的代码。
+1. **The real abstraction of KV-aware routing is converting cache hits into time, not finding the longest prefix.** Kinference's `predicted_wait_ms` folds uncached blocks, remaining in-flight prefill, engine queues, and decode contention into a single millisecond figure. Even my bare-bones two-term linear score opened a ~6× goodput lead on the hot workload. A prefix-only router looks great under uniform traffic, then crushes a single GPU the moment a hot system prompt shows up—and hot system prompts are the norm in production.
+
+2. **The most dangerous failures are silent.** Tokenization or chat-template drift throws no errors; it simply drops hit rate back to random. An optimistic routing table quietly erodes p99. Kinference's observability design—defaulting to the engine's `/render`, offering a `compare` mode to count divergences, and logging predicted vs. observed latency on every request—is more worth copying than the scoring formula itself.
+
+3. **Coefficients have to be fitted to your own data.** Even inside the same repository, code defaults and Helm defaults differ by orders of magnitude (`queue_ms_per_entry` is 1000 vs. 0.2). Part of why my `kv` policy won so cleanly is that its prefill slope exactly matched the mock. In a real cluster, predictor miscalibration turns straight into bad routing decisions.
+
+4. **The policy layer is designed in the right direction, but evaluate it against the code rather than the blog examples.** `consider` / `exclude` / `select` / `onEmpty` cleanly separate hard constraints, optimization, and fail-closed defaults—far cleaner than scattering special cases inside a router. On `be2a7ad`, however, nothing produces request tags yet and semantic classifiers aren't implemented, so compliance rules like PII isolation cannot rely on tag guards today.
+
+5. **This mock is good for building intuition, not for drawing production conclusions.** If I were to push it further, the priorities would be: add bursty new-prefix arrivals to actually measure event delay and dispatch credit; sweep concurrency; and replace linear prefill / independent decode with a quadratic model and prefill-decode interference to check whether the policy ranking holds.
+
+---
+
+## References
+
+- [vLLM Blog: Introducing Kinference: An Open Source Inference Control Plane for vLLM and Kubernetes (2026-11-04)](https://vllm-project.github.io/2026/11/04/introducing-kinference.html) — source of the 95% median TTFT, 45% median E2E, and 7.4× / ≈3.5× goodput figures, as well as the three `InferencePolicy` YAML examples cited above.
+- [Buoyant: Distributed Inference Benchmarks: Kinference vs. Plain Kubernetes (William Morgan, 2026-11-04)](https://buoyant.io/blog/distributed-inference-benchmarks-kinference-vs-plain-kubernetes) — cluster setup, workloads, SLOs, confidence intervals, and per-concurrency capacity tables; linked via "Read more details" from the announcement post.
+- [GitHub: Kinference-AI/kinference](https://github.com/Kinference-AI/kinference), commit `be2a7adab327d6f39cded0b3f2b2bf6a7b523f98` (2026-11-06 03:11 PST) — files read for this post: `README.md`, `ARCHITECTURE.md`, `docs/request-flow.md`, `crates/kinference-router/src/picker.rs`, `crates/kinference-router/src/service/{scoring,lifecycle}.rs`, `crates/kinference-fleet/src/profile.rs`, `crates/kinference-policy/src/engine.rs`, `charts/kinference-crds/templates/kinference.buoyant.io_inferencepolicies.yaml`, `charts/kinference/values.yaml`.
+- [Kinference Docs](https://kinference.ai/docs/) — the blog notes to treat the latest docs as authoritative; this post does not quote the docs site and relies strictly on the repository code.
+- [Go mock lab for this post: `labs/kv-router/`](https://github.com/Lios09/Blog/tree/main/labs/kv-router) — `tokens.go`, `backend.go`, `router.go`, `loadgen.go`, `main.go`, `lab_test.go`, `run.sh`, `summarize.py`; raw data in `results.csv`, `pitfalls.csv`, `calibration.txt`, `summary.md`. All of this is my own educational code, not Kinference or vLLM code.

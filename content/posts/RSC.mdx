@@ -17,33 +17,33 @@ cover: "/images/posts/nextjs-mdx/cover.jpg"
 
 ---
 
-**RSC ≠ “浏览器请求 RSC → 得到 RSC 数据 → 再整体 hydration → 页面出现”。**
+**RSC ≠ "Browser requests RSC → receives RSC data → hydrates the whole page → page appears."**
 
-Next.js 现在实际上把 **HTML 首屏、RSC Payload、Hydration** 这几个东西组合起来使用。
+In practice, modern Next.js combines **initial HTML, RSC Payload, and Hydration** together.
 
-你问的核心其实是：
+The core of what you are really asking is:
 
-**既然传统 SSR 已经可以“服务端生成 HTML → 浏览器直接显示 → 再 hydration”，那 RSC 到底比传统 SSR 好在哪里？**
+**If traditional SSR can already do "server generates HTML → browser displays it immediately → then hydrates," what makes RSC actually better than traditional SSR?**
 
-这个问题非常关键。
+That is the crucial question.
 
 ---
 
-# **先把传统 SSR 和 RSC 摆在一起**
+# **Putting Traditional SSR and RSC Side by Side**
 
-假设：
+Suppose you have:
 
 ```tsx
 export default async function Page() {
-  const products = await db.products.findMany()
+  const products = await db.products.findMany();
 
-  return <ProductList products={products} />
+  return <ProductList products={products} />;
 }
 ```
 
-## **传统 SSR**
+## **Traditional SSR**
 
-典型流程：
+Typical flow:
 
 ```
 Browser
@@ -52,9 +52,9 @@ Browser
    ▼
 Server
    │
-   ├── 执行 React
-   ├── 查 DB
-   ├── 生成 HTML
+   ├── Run React
+   ├── Query DB
+   ├── Generate HTML
    │
    ▼
 HTML
@@ -62,14 +62,14 @@ HTML
    ▼
 Browser
    │
-   ├── 显示 HTML
+   ├── Display HTML
    │
-   └── 下载 JS
+   └── Download JS
           ↓
        hydration
 ```
 
-最后浏览器里：
+In the end, inside the browser:
 
 ```
 HTML
@@ -79,38 +79,38 @@ JS
 React App
 ```
 
-**整个 React 组件树最终都需要在客户端有对应的 JS。**
+**The entire React component tree still needs corresponding JavaScript on the client.**
 
 ---
 
-# **RSC 最大的变化**
+# **The Biggest Change in RSC**
 
-RSC 的核心不是：
+The core idea of RSC is not:
 
-“SSR 速度更快。”
+"SSR, just faster."
 
-而是：
+It is:
 
-**Server Component 根本不需要发送到浏览器执行。**
+**Server Components never need to be sent to the browser to execute at all.**
 
-这是理解 RSC 最重要的一句话。
+That is the single most important sentence for understanding RSC.
 
-比如：
+For example:
 
 ```tsx
 export default async function ProductPage() {
-  const products = await db.products.findMany()
+  const products = await db.products.findMany();
 
   return (
     <div>
       <h1>Products</h1>
       <ProductList products={products} />
     </div>
-  )
+  );
 }
 ```
 
-如果这些都是 Server Components：
+If all of these are Server Components:
 
 ```
 ProductPage
@@ -122,61 +122,61 @@ ProductPage
    └── ...
 ```
 
-这些组件的代码：
+The code for these components is:
 
 ```
-不会
+Never
 ↓
-发送到浏览器
+Sent to the browser
 ```
 
-而是在服务器执行完。
+Instead, it runs to completion on the server.
 
 ---
 
-# **这就是 RSC 和传统 SSR 最大的区别**
+# **This Is the Biggest Difference Between RSC and Traditional SSR**
 
-传统 SSR：
+Traditional SSR:
 
 ```
 Server
   ↓
-生成 HTML
+Generate HTML
   ↓
 Browser
   ↓
-还需要 React JS
+Still needs React JS
   ↓
 hydration
 ```
 
-RSC：
+RSC:
 
 ```
 Server Component
        ↓
-只在 Server 执行
+Runs only on the Server
        ↓
-生成 HTML + RSC Payload
+Generate HTML + RSC Payload
        ↓
 Browser
        ↓
-只有 Client Component 需要 JS
+Only Client Components need JS
 ```
 
-所以真正的革命其实是：
+So the real breakthrough is:
 
-**把 React Component Tree 拆成 Server Component 和 Client Component。**
+**Splitting the React Component Tree into Server Components and Client Components.**
 
 ---
 
-# **举个非常实际的例子**
+# **A Concrete Example**
 
-假设你的页面：
+Suppose your page looks like this:
 
 ```tsx
 export default async function Page() {
-  const products = await db.products.findMany()
+  const products = await db.products.findMany();
 
   return (
     <main>
@@ -184,11 +184,11 @@ export default async function Page() {
       <ProductList products={products} />
       <Footer />
     </main>
-  )
+  );
 }
 ```
 
-其中：
+Where:
 
 ```
 Header       Server Component
@@ -196,7 +196,7 @@ ProductList  Server Component
 Footer       Server Component
 ```
 
-那么浏览器不需要下载：
+Then the browser does not need to download:
 
 ```
 Header.js
@@ -204,25 +204,25 @@ ProductList.js
 Footer.js
 ```
 
-因为它们根本不在客户端运行。
+Because they never run on the client in the first place.
 
 ---
 
-# **只有 Client Component 才需要 JS**
+# **Only Client Components Need JS**
 
-比如：
+For example:
 
 ```tsx
-'use client'
+"use client";
 
 export function AddToCartButton() {
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(false);
 
-  return <button>加入购物车</button>
+  return <button>Add to Cart</button>;
 }
 ```
 
-这个组件需要：
+This component needs:
 
 ```
 JS
@@ -231,10 +231,10 @@ Browser
 ↓
 Hydration
 ↓
-可以交互
+Interactive
 ```
 
-于是最终你的页面可能变成：
+So your final page ends up looking like this:
 
 ```
                     Server
@@ -243,7 +243,7 @@ Hydration
           │                       │
      Server Components       Client Components
           │                       │
-       不发 JS                  发 JS
+       No JS sent              JS sent
           │                       │
           ▼                       ▼
         HTML                 Hydration
@@ -255,19 +255,19 @@ Hydration
 
 ---
 
-# **那 RSC Payload 到底是什么？**
+# **So What Exactly Is the RSC Payload?**
 
-这个地方非常容易误解。
+This part is very easy to misunderstand.
 
-RSC Payload 不是：
+The RSC Payload is not:
 
-“把整个网页序列化成 JSON，然后浏览器再把 JSON 变成 HTML。”
+"Serialize the entire web page into JSON, then have the browser turn that JSON back into HTML."
 
-不是这么简单。
+It is not that simplistic.
 
-它是一种 **React Server Components 专用的数据格式**，描述 Server Component 渲染出来的 React 树，以及 Server/Client Component 之间的边界、Props、引用等。
+It is a **data format purpose-built for React Server Components** that describes the React tree rendered by Server Components, along with the boundaries between Server and Client Components, props, module references, and so on.
 
-例如概念上可以理解成：
+Conceptually, you can think of it like this:
 
 ```
 Server
@@ -285,29 +285,29 @@ Server
        RSC Payload
 ```
 
-浏览器拿到之后，React 可以据此构造客户端需要的 React Tree。
+Once the browser receives it, React can use it to construct the React tree needed on the client.
 
 ---
 
-# **那首屏是不是请求 RSC？**
+# **Does the Initial Page Load Request RSC?**
 
-这里要特别纠正你前面那句话。
+Here we need to specifically correct that earlier assumption.
 
-**首屏导航不应该简单理解成：**
+**Initial page navigation should not be simplified to:**
 
 ```
 Browser
  ↓
-请求 RSC
+Request RSC
  ↓
-收到 RSC
+Receive RSC
  ↓
 hydration
  ↓
-页面显示
+Page displays
 ```
 
-对于 Next.js 的初始加载，通常会同时涉及：
+For an initial load in Next.js, all three of these are typically involved together:
 
 ```
 HTML
@@ -317,13 +317,13 @@ RSC Payload
 Client JS
 ```
 
-HTML 可以让浏览器**尽早看到页面内容**。
+HTML lets the browser **display the page content as early as possible**.
 
-而 RSC Payload 则帮助 React 理解 Server Component Tree。
+The RSC Payload helps React understand the Server Component tree.
 
-Client JS 则负责 Client Components 的 hydration。
+Client JS handles hydration for Client Components.
 
-所以更接近：
+So the actual flow is much closer to:
 
 ```
                     Server
@@ -346,36 +346,36 @@ Client JS 则负责 Client Components 的 hydration。
 
 ---
 
-# **那么问题来了**
+# **Now for the Real Question**
 
-你真正的问题：
+What you are really asking is:
 
-**“那传统 SSR 也可以 HTML + hydration，RSC 到底优势在哪？”**
+**"If traditional SSR can also do HTML + hydration, what advantage does RSC actually have?"**
 
-答案是：
+The answer is:
 
-## **JS 体积和客户端执行量。**
+## **JS bundle size and client-side execution.**
 
-这才是 RSC 最核心的优势之一。
+That is one of the most fundamental advantages of RSC.
 
 ---
 
-# **看一个极端例子**
+# **Consider an Extreme Example**
 
-假设一个页面有：
-
-```
-100 个组件
-```
-
-其中：
+Suppose a page has:
 
 ```
-95 个只是展示
-5 个需要交互
+100 components
 ```
 
-传统 SSR：
+Of those:
+
+```
+95 are display-only
+5 need interactivity
+```
+
+Traditional SSR:
 
 ```
 Server
@@ -384,44 +384,44 @@ HTML
 
 Browser
  ↓
-下载整个 React 页面相关 JS
+Download JS for the entire React page
  ↓
 hydration
  ↓
-100 个组件参与客户端 React
+All 100 components participate in client-side React
 ```
 
-而 RSC：
+Whereas with RSC:
 
 ```
 Server Components
-95 个
+95 components
  ↓
-服务器执行
+Run on the server
  ↓
-不发送组件 JS
+No component JS sent
 
 Client Components
-5 个
+5 components
  ↓
-发送 JS
+JS sent
  ↓
 hydration
 ```
 
-于是：
+So what used to be:
 
 ```
-传统 SSR
+Traditional SSR
 
 HTML
 +
-100 个组件的客户端 JS
+Client JS for 100 components
 +
 hydration
 ```
 
-变成：
+Becomes:
 
 ```
 RSC
@@ -430,16 +430,16 @@ HTML
 +
 RSC Payload
 +
-5 个 Client Components 的 JS
+JS for 5 Client Components
 ```
 
-这就是非常大的区别。
+That is a massive difference.
 
 ---
 
-# **而且 RSC 还能直接访问服务器资源**
+# **RSC Can Also Access Server Resources Directly**
 
-例如：
+For example:
 
 ```tsx
 async function ProductList() {
@@ -449,7 +449,7 @@ async function ProductList() {
 }
 ```
 
-你可以直接：
+You can go straight from:
 
 ```
 Component
@@ -457,7 +457,7 @@ Component
 DB
 ```
 
-而不是：
+Instead of:
 
 ```
 Component
@@ -469,27 +469,27 @@ API Route
 DB
 ```
 
-因为 Server Component 本身就在服务器。
+Because a Server Component already lives on the server.
 
-所以你可以：
+So you can write:
 
 ```tsx
-import { db } from '@/lib/db'
+import { db } from "@/lib/db";
 
 export default async function Page() {
-  const data = await db.products.findMany()
+  const data = await db.products.findMany();
 
-  return <Products data={data} />
+  return <Products data={data} />;
 }
 ```
 
-数据库访问不会进入客户端 bundle。
+Database access code never enters the client bundle.
 
-这带来两个巨大好处：
+This brings two major benefits:
 
-### **1. 安全**
+### **1. Security**
 
-数据库相关代码：
+Database-related code:
 
 ```
 DB credentials
@@ -497,113 +497,113 @@ ORM
 server-only libraries
 ```
 
-不会发送给浏览器。
+is never sent to the browser.
 
-### **2. 减少客户端 JS**
+### **2. Less Client-Side JS**
 
-你不需要为了获取数据，把大量逻辑搬到浏览器。
+You do not need to ship large amounts of data-fetching logic to the browser just to load data.
 
 ---
 
-# **还有一个传统 SSR 很难做到的优势：导航**
+# **Another Advantage Traditional SSR Struggles With: Navigation**
 
-这其实是 RSC 非常漂亮的地方。
+This is actually one of the cleanest parts of RSC.
 
-假设你现在：
+Suppose you are currently on:
 
 ```
 /products
 ```
 
-点击：
+And you click:
 
 ```
 /products/123
 ```
 
-传统网站可能：
+A traditional website might do:
 
 ```
 GET /products/123
 ↓
-完整 HTML
+Full HTML
 ↓
-替换整个页面
+Replace the entire page
 ```
 
-而 Next.js App Router 可以进行：
+Whereas the Next.js App Router can do:
 
 ```
-点击 Link
+Click Link
    ↓
-请求 RSC Payload
+Request RSC Payload
    ↓
-拿到新的 React Tree
+Receive new React Tree
    ↓
-只更新需要变化的部分
+Update only the parts that changed
 ```
 
-概念上：
+Conceptually:
 
 ```
-旧 Tree
+Old Tree
 
 <App>
- ├── Header       ← 不变
- ├── ProductList  ← 不变
- └── Product      ← 变化
+ ├── Header       ← unchanged
+ ├── ProductList  ← unchanged
+ └── Product      ← changed
 ```
 
-导航之后：
+After navigation:
 
 ```
 <App>
- ├── Header       ← 保留
- ├── ProductList  ← 保留
- └── Product      ← 更新
+ ├── Header       ← preserved
+ ├── ProductList  ← preserved
+ └── Product      ← updated
 ```
 
-所以 RSC Payload 在**客户端导航**场景特别重要。
+This is why the RSC Payload is especially important for **client-side navigation**.
 
 ---
 
-# **这也是为什么你会看到 RSC 请求**
+# **This Is Also Why You See RSC Requests**
 
-你可能在 Chrome DevTools 里看到：
+In Chrome DevTools, you might see requests like:
 
 ```
 ?_rsc=xxxx
 ```
 
-或者类似的请求。
+or something similar.
 
-这时候确实是在：
+In that case, what is happening really is:
 
 ```
 Browser
     ↓
-请求 RSC Payload
+Request RSC Payload
     ↓
 Server
     ↓
-执行 Server Components
+Run Server Components
     ↓
-返回 RSC Payload
+Return RSC Payload
     ↓
-React 更新客户端 Tree
+React updates client Tree
 ```
 
-这个主要是 **App Router 的客户端导航 / RSC 更新机制**。
+This is mainly **the App Router's client-side navigation / RSC update mechanism**.
 
-所以：
+So:
 
-**初始访问和后续客户端导航，不要混在一起理解。**
+**Do not conflate initial page loads with subsequent client-side navigations.**
 
 ---
 
-# **RSC 真正改变的是“React 的执行位置”**
+# **What RSC Really Changes Is "Where React Runs"**
 
-传统 SSR：
+Traditional SSR:
 
 ```
                  React
@@ -618,7 +618,7 @@ React 更新客户端 Tree
               hydration
 ```
 
-RSC：
+RSC:
 
 ```
                  React Tree
@@ -629,32 +629,32 @@ RSC：
           │                     │
        Server                Browser
           │                     │
-     不发 JS                   JS
+      No JS sent                JS
                                 │
                             hydration
 ```
 
-所以 RSC 不是简单的：
+So RSC is not simply:
 
-“SSR 的下一代 HTML 渲染技术。”
+"Next-generation HTML rendering technology for SSR."
 
-更准确的是：
+More accurately:
 
-**RSC 是一种把 React Component Tree 拆成 Server/Client 两种执行环境的架构。**
+**RSC is an architecture that splits the React Component Tree across two execution environments: Server and Client.**
 
 ---
 
-# **还有一个非常重要的误区**
+# **One More Crucial Misconception**
 
-**RSC 不等于 SSR。**
+**RSC is not the same thing as SSR.**
 
-这两个东西经常被混在一起。
+The two get conflated all the time.
 
 ### **SSR**
 
-解决：
+Solves:
 
-**HTML 在哪里生成？**
+**Where is the HTML generated?**
 
 ```
 Server → HTML
@@ -662,16 +662,16 @@ Server → HTML
 
 ### **RSC**
 
-解决：
+Solves:
 
-**React Component 在哪里执行？**
+**Where do React Components execute?**
 
 ```
 Server Component → Server
 Client Component → Browser
 ```
 
-所以它们实际上可以组合：
+So they can actually be combined:
 
 ```
 RSC
@@ -679,13 +679,13 @@ RSC
 SSR
 ```
 
-这正是 Next.js 做的事情。
+Which is exactly what Next.js does.
 
 ---
 
-# **最终你可以这么理解 Next.js**
+# **How to Think About Modern Next.js**
 
-现代 Next.js 大概是：
+Modern Next.js roughly looks like this:
 
 ```
                  Next.js
@@ -694,41 +694,41 @@ SSR
        │            │            │
       RSC          SSR         Streaming
        │            │            │
-Server/Client    HTML 首屏     分块发送
+Server/Client  Initial HTML   Chunked delivery
 Components
        │
        ▼
-减少 Client JS
+Less Client JS
 ```
 
-所以你刚才的疑惑其实非常准确：
+So your earlier skepticism was actually spot-on:
 
-**“如果只是 HTML → 浏览器 → hydration，那 RSC 看起来确实没什么意义。”**
+**"If it were just HTML → browser → hydration, RSC really wouldn't seem to have much point."**
 
-因为 **RSC 的价值根本不在于“比 SSR 更快地生成 HTML”**。
+Because **the value of RSC is not about "generating HTML faster than SSR."**
 
-它真正解决的是：
+What it actually solves is this:
 
-**以前 SSR 虽然把 HTML 在服务器生成了，但为了让 React 接管页面，浏览器最终还是得拿到大量组件 JS。RSC 让大量组件从架构上永远停留在服务器。**
+**With traditional SSR, even though HTML was generated on the server, the browser still had to download a large amount of component JS so React could take over the page. RSC lets a huge portion of your components stay permanently on the server by architecture.**
 
-一句话总结：
+In one sentence:
 
-**SSR 解决“HTML 在哪生成”；RSC 解决“React 组件在哪执行”。**
+**SSR answers "where is HTML generated?"; RSC answers "where do React components run?"**
 
-而 Next.js 把两者组合起来：
+And Next.js combines the two:
 
 ```
 Server Components
        ↓
-服务器执行
+Run on the server
        ↓
 HTML + RSC Payload
        ↓
 Browser
        ↓
-只有 Client Components
+Only Client Components
        ↓
-下载 JS + Hydration
+Download JS + Hydration
 ```
 
-这就是为什么 RSC 比“传统 SSR + hydration”更有意义。
+That is why RSC is far more meaningful than "traditional SSR + hydration."

@@ -1,17 +1,38 @@
+import type { Route } from "next";
+import Link from "next/link";
 import type { Post } from "@/content/types";
 import { formatDate } from "@/lib/utils";
 
 interface Props {
   post: Post;
+  alternateHref?: string | null;
 }
 
-export async function PostHeader({ post }: Props) {
-  const { metadata, readingTime } = post;
+export async function PostHeader({ post, alternateHref }: Props) {
+  const { metadata, readingTime, locale } = post;
+  const alternateLabel = locale === "zh" ? "zh-CN" : "en-US";
+  const alternateLang = locale === "zh" ? "en-US" : "zh-CN";
 
   return (
     <header>
-      {metadata.category && (
-        <div className="mb-4 font-medium text-sm">{metadata.category}</div>
+      {(metadata.category || alternateHref) && (
+        <div className="mb-4 flex items-center justify-between gap-4 text-sm">
+          {metadata.category ? (
+            <div className="font-medium">{metadata.category}</div>
+          ) : (
+            <div />
+          )}
+
+          {alternateHref && (
+            <Link
+              href={alternateHref as Route}
+              hrefLang={alternateLang}
+              className="text-muted-foreground underline-offset-4 transition-colors hover:text-foreground hover:underline"
+            >
+              {alternateLabel}
+            </Link>
+          )}
+        </div>
       )}
 
       <h1 className="font-bold text-4xl leading-tight tracking-tight md:text-5xl">

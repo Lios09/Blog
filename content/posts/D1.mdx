@@ -15,7 +15,7 @@ cover: "/images/posts/nextjs-mdx/cover.jpg"
 
 ---
 
-Schema-SQL-Migration-Worker API：
+Schema - SQL - Migration - Worker API:
 
 ```
 TypeScript Schema
@@ -33,27 +33,27 @@ SQL Migration
 Worker API
 ```
 
-这里有一个很重要的分工：
+There is an important separation of responsibilities here:
 
-- **Drizzle ORM**：TypeScript ↔ 数据库查询
-- **Drizzle Kit**：Schema → Migration
-- **Wrangler**：Cloudflare Worker / D1 的开发、部署和 D1 migration 执行
-- **D1**：真正存数据
+- **Drizzle ORM**: TypeScript ↔ database queries
+- **Drizzle Kit**: Schema → Migration
+- **Wrangler**: Local development, deployment, and running D1 migrations for Cloudflare Workers / D1
+- **D1**: Actually stores the data
 
-Drizzle 官方把这种方式称为 **codebase-first**：TypeScript schema 是数据库结构的 source of truth，Drizzle Kit 根据 schema 变化生成 SQL migration。
+Drizzle officially calls this approach **codebase-first**: your TypeScript schema is the source of truth for the database structure, and Drizzle Kit generates SQL migrations from changes to that schema.
 
 ---
 
-# **一、先看最终项目**
+# **1. The Final Project Structure**
 
-我们做一个用户 API：
+We are going to build a simple users API:
 
 ```
 GET  /users
 POST /users
 ```
 
-项目：
+Project layout:
 
 ```
 my-api/
@@ -76,17 +76,17 @@ my-api/
 └── tsconfig.json
 ```
 
-注意：
+Note:
 
-**这里的 migration 目录和我们之前纯 Wrangler 的例子稍微不同。**
+**The `migrations` directory here looks slightly different from a plain Wrangler setup.**
 
-Drizzle Kit 默认会生成自己的 migration 结构；Cloudflare D1 现在也支持通过 `migrations_pattern` 配置识别这种嵌套 migration 布局。
+Drizzle Kit generates its own migration structure by default; Cloudflare D1 now also supports recognizing this nested migration layout via the `migrations_pattern` configuration option.
 
 ---
 
-# **二、安装**
+# **2. Installation**
 
-先创建 Worker：
+First, scaffold the Worker:
 
 ```bash
 npm create cloudflare@latest my-api
@@ -94,47 +94,47 @@ cd my-api
 npm install
 ```
 
-安装 Drizzle：
+Install Drizzle:
 
 ```bash
 npm install drizzle-orm
 npm install -D drizzle-kit
 ```
 
-Drizzle 官方的 D1 文档也是使用 `drizzle-orm` + `drizzle-kit` 这套组合。
+Drizzle's official D1 documentation also uses this exact `drizzle-orm` + `drizzle-kit` combination.
 
 ---
 
-# **三、先创建线上 D1**
+# **3. Create the Remote D1 Database First**
 
-这一步还是 Wrangler：
+This step still uses Wrangler:
 
 ```bash
 npx wrangler login
 ```
 
-然后：
+Then:
 
 ```bash
 npx wrangler d1 create my-api-db
 ```
 
-假设得到：
+Suppose the output gives you:
 
 ```
 database_name = "my-api-db"
 database_id   = "abc123..."
 ```
 
-注意：
+Note:
 
-**这个命令创建的是 Cloudflare 上的 D1，不是本地数据库。**
+**This command creates a D1 database on Cloudflare, not a local database.**
 
 ---
 
-# **四、配置 Wrangler**
+# **4. Configure Wrangler**
 
-`wrangler.jsonc`：
+`wrangler.jsonc`:
 
 ```json
 {
@@ -154,21 +154,21 @@ database_id   = "abc123..."
 }
 ```
 
-这里：
+Here:
 
 ```
 binding = DB
 ```
 
-最终 Worker 里面：
+Inside your Worker:
 
 ```tsx
-env.DB
+env.DB;
 ```
 
-就是 D1。
+is your D1 instance.
 
-Drizzle 对 D1 的基本连接方式也是：
+And the basic way to connect Drizzle to D1 is:
 
 ```tsx
 const db = drizzle(env.DB);
@@ -176,17 +176,17 @@ const db = drizzle(env.DB);
 
 ---
 
-# **五、写 TypeScript Schema**
+# **5. Write the TypeScript Schema**
 
-现在最关键的一步来了。
+Now comes the most important step.
 
-创建：
+Create:
 
 ```
 src/db/schema.ts
 ```
 
-写：
+Write:
 
 ```tsx
 import { sqliteTable, integer, text } from "drizzle-orm/sqlite-core";
@@ -204,19 +204,19 @@ export const users = sqliteTable("users", {
 });
 ```
 
-注意：
+Notice:
 
-**我们现在没有写 SQL。**
+**We haven't written any SQL yet.**
 
-没有：
+No:
 
 ```sql
 CREATE TABLE users ...
 ```
 
-而是写 TypeScript。
+Instead, we write TypeScript.
 
-这就是 Drizzle 的核心体验：
+That is the core experience of Drizzle:
 
 ```
 schema.ts
@@ -225,22 +225,22 @@ schema.ts
     ▼
 Drizzle Kit
     │
-    │ 自动 diff
+    │ auto diff
     ▼
 migration.sql
 ```
 
 ---
 
-# **六、告诉 Drizzle Schema 在哪里**
+# **6. Point Drizzle to Your Schema**
 
-创建：
+Create:
 
 ```
 drizzle.config.ts
 ```
 
-内容：
+With the following content:
 
 ```tsx
 import { defineConfig } from "drizzle-kit";
@@ -252,41 +252,41 @@ export default defineConfig({
 });
 ```
 
-这里最重要的是：
+The most important lines here are:
 
 ```tsx
-schema: "./src/db/schema.ts"
+schema: "./src/db/schema.ts";
 ```
 
-以及：
+and:
 
 ```tsx
-out: "./migrations"
+out: "./migrations";
 ```
 
-意思就是：
+This simply tells Drizzle:
 
-我的数据库模型在这里；你生成的 migration 放这里。
+Here is where my database models live, and here is where to output generated migrations.
 
-Drizzle Kit 的 `generate` 会读取当前 schema，并和之前 migration 的 snapshot 比较，然后生成新的 SQL migration。
+When you run `drizzle-kit generate`, it reads the current schema, diffs it against the previous migration snapshot, and generates a new SQL migration.
 
 ---
 
-# **七、第一次生成 Migration**
+# **7. Generate Your First Migration**
 
-现在执行：
+Now run:
 
 ```bash
 npx drizzle-kit generate --name init
 ```
 
-Drizzle 会分析：
+Drizzle inspects:
 
 ```
 src/db/schema.ts
 ```
 
-发现你定义了：
+sees that you defined:
 
 ```
 users
@@ -296,9 +296,9 @@ users
  └── created_at
 ```
 
-于是自动生成 migration。
+and automatically generates a migration.
 
-大概会得到：
+You will end up with something like:
 
 ```
 migrations/
@@ -307,7 +307,7 @@ migrations/
     └── snapshot.json
 ```
 
-`migration.sql` 里面类似：
+`migration.sql` will look roughly like this:
 
 ```sql
 CREATE TABLE `users` (
@@ -321,53 +321,53 @@ CREATE UNIQUE INDEX `users_email_unique`
 ON `users` (`email`);
 ```
 
-**这个 SQL 是 Drizzle 生成的。**
+**Drizzle generated this SQL for you.**
 
-所以现在你已经可以看到：
+So by now you can clearly see the flow:
 
 ```
-                    你写
-                      │
-                      ▼
-              src/db/schema.ts
-                      │
-                      │ generate
-                      ▼
-             migration.sql
-                      │
-                      │ apply
-                      ▼
-                    D1
+                    You write
+                       │
+                       ▼
+               src/db/schema.ts
+                       │
+                       │ generate
+                       ▼
+               migration.sql
+                       │
+                       │ apply
+                       ▼
+                      D1
 ```
 
 ---
 
-# **八、这时候不要直接修改 migration**
+# **8. Don't Edit Migrations Directly**
 
-假设生成了：
+Suppose you generated:
 
 ```
 0000_init
 ```
 
-然后 commit：
+and committed it:
 
 ```bash
 git add .
 git commit -m "init database schema"
 ```
 
-之后如果要修改数据库：
+Whenever you want to change the database later:
 
-**修改 Schema，而不是修改旧 migration。**
+**Edit the schema, not old migration files.**
 
-例如现在我们增加：
+For example, let's add:
 
 ```tsx
 age: integer("age"),
 ```
 
-变成：
+so the table definition becomes:
 
 ```tsx
 export const users = sqliteTable("users", {
@@ -385,28 +385,28 @@ export const users = sqliteTable("users", {
 });
 ```
 
-然后：
+Then run:
 
 ```bash
 npx drizzle-kit generate --name add-age
 ```
 
-Drizzle 会比较：
+Drizzle compares:
 
 ```
-旧 Schema
-   ↓
-新 Schema
+Old Schema
+    ↓
+New Schema
 ```
 
-发现：
+detects:
 
 ```
 users
   + age
 ```
 
-于是生成：
+and generates:
 
 ```
 migrations/
@@ -419,54 +419,54 @@ migrations/
     └── snapshot.json
 ```
 
-里面可能是：
+The new SQL will look something like:
 
 ```sql
 ALTER TABLE `users`
 ADD `age` integer;
 ```
 
-这就是我们想要的 migration。
+That is the exact migration we want.
 
 ---
 
-# **九、现在进入本地 D1**
+# **9. Working with Local D1**
 
-这里有一个特别容易混淆的地方：
+Here is a point that trips up a lot of people:
 
 ```
 Drizzle generate
 ```
 
-**不会修改数据库。**
+**does not touch the database.**
 
-它只是：
+All it does is:
 
 ```
 Schema → SQL
 ```
 
-所以：
+So:
 
 ```bash
 npx drizzle-kit generate
 ```
 
-只是生成文件。
+only writes files to disk.
 
-真正把 migration 应用到 D1，是下一步。
+Actually applying those migrations to D1 happens in the next step.
 
 ---
 
-# **十、本地应用 Migration**
+# **10. Apply Migrations Locally**
 
-因为我们用的是 Cloudflare D1，所以这里可以让 Wrangler 管理 migration：
+Since we are using Cloudflare D1, we can let Wrangler manage applying migrations:
 
 ```bash
 npx wrangler d1 migrations apply my-api-db --local
 ```
 
-这时候：
+At this point:
 
 ```
 migrations/
@@ -478,42 +478,42 @@ migrations/
 Local D1
 ```
 
-Cloudflare 官方的 `d1 migrations apply` 支持 `--local` 和 `--remote` 两种模式；`--local` 用于本地开发，`--remote` 用于远程 D1。
+Cloudflare's `d1 migrations apply` command supports both `--local` and `--remote` modes: `--local` targets your local dev database, and `--remote` targets the remote D1 database.
 
 ---
 
-# **十一、启动 Worker**
+# **11. Start the Worker**
 
-现在：
+Now run:
 
 ```bash
 npx wrangler dev
 ```
 
-Worker 启动。
+Your Worker starts up.
 
-然后：
+Requests to:
 
 ```
 http://localhost:8787
 ```
 
-访问的是：
+go through:
 
 ```
-本地 Worker
-    │
-    ▼
-Local D1
+Local Worker
+     │
+     ▼
+ Local D1
 ```
 
-而不是生产数据库。
+rather than your production database.
 
 ---
 
-# **十二、Worker 中使用 Drizzle**
+# **12. Use Drizzle in Your Worker**
 
-现在修改：
+Now update:
 
 ```
 src/index.ts
@@ -528,47 +528,31 @@ interface Env {
 }
 
 export default {
-  async fetch(
-    request: Request,
-    env: Env,
-  ) {
+  async fetch(request: Request, env: Env) {
     const db = drizzle(env.DB);
 
     const url = new URL(request.url);
 
-    if (
-      url.pathname === "/users" &&
-      request.method === "GET"
-    ) {
-      const result = await db
-        .select()
-        .from(users);
+    if (url.pathname === "/users" && request.method === "GET") {
+      const result = await db.select().from(users);
 
       return Response.json(result);
     }
 
-    if (
-      url.pathname === "/users" &&
-      request.method === "POST"
-    ) {
+    if (url.pathname === "/users" && request.method === "POST") {
       const body = await request.json<{
         name: string;
         email: string;
         age?: number;
       }>();
 
-      await db
-        .insert(users)
-        .values({
-          name: body.name,
-          email: body.email,
-          age: body.age,
-        });
+      await db.insert(users).values({
+        name: body.name,
+        email: body.email,
+        age: body.age,
+      });
 
-      return Response.json(
-        { ok: true },
-        { status: 201 },
-      );
+      return Response.json({ ok: true }, { status: 201 });
     }
 
     return new Response("Not Found", {
@@ -578,20 +562,20 @@ export default {
 };
 ```
 
-这里非常漂亮：
+Look how clean this is:
 
 ```tsx
 const db = drizzle(env.DB);
 ```
 
-然后：
+Then:
 
 ```tsx
-db.select()
-db.insert()
+db.select();
+db.insert();
 ```
 
-完全不需要自己写：
+You never have to hand-write:
 
 ```sql
 SELECT ...
@@ -600,15 +584,15 @@ INSERT ...
 
 ---
 
-# **十三、测试**
+# **13. Test It**
 
-启动：
+Start the dev server:
 
 ```bash
 npx wrangler dev
 ```
 
-POST：
+Send a `POST` request:
 
 ```bash
 curl -X POST http://localhost:8787/users \
@@ -616,13 +600,13 @@ curl -X POST http://localhost:8787/users \
   -d '{"name":"Alice","email":"alice@example.com","age":25}'
 ```
 
-然后：
+Then fetch the users:
 
 ```bash
 curl http://localhost:8787/users
 ```
 
-得到：
+You will get:
 
 ```json
 [
@@ -636,7 +620,7 @@ curl http://localhost:8787/users
 ]
 ```
 
-整个本地链路：
+The entire local request path looks like this:
 
 ```
 Browser / curl
@@ -656,19 +640,19 @@ Local D1
 
 ---
 
-# **十四、然后我们继续修改 Schema**
+# **14. Evolving the Schema**
 
-假设产品经理突然说：
+Suppose the product manager suddenly asks for a new requirement:
 
-用户还要有手机号。
+Users need a phone number field too.
 
-你不用自己写：
+You don't hand-write:
 
 ```sql
 ALTER TABLE...
 ```
 
-而是修改：
+Instead, you update the schema:
 
 ```tsx
 export const users = sqliteTable("users", {
@@ -688,13 +672,13 @@ export const users = sqliteTable("users", {
 });
 ```
 
-然后：
+Then run:
 
 ```bash
 npx drizzle-kit generate --name add-phone
 ```
 
-得到：
+You get:
 
 ```
 0002_add-phone/
@@ -702,26 +686,26 @@ npx drizzle-kit generate --name add-phone
     snapshot.json
 ```
 
-大概：
+Containing something like:
 
 ```sql
 ALTER TABLE `users`
 ADD `phone` text;
 ```
 
-然后本地：
+Apply it locally:
 
 ```bash
 npx wrangler d1 migrations apply my-api-db --local
 ```
 
-再测试。
+Then test again.
 
 ---
 
-# **十五、最后部署生产**
+# **15. Deploy to Production**
 
-确认：
+Once you have verified the entire local chain:
 
 ```
 Schema
@@ -732,26 +716,24 @@ Local D1
    ↓
 Worker
    ↓
-测试
+Test
 ```
 
-都没问题。
-
-这时候先把 production D1 migration 执行掉：
+and everything works as expected, apply the migrations to production D1 first:
 
 ```bash
 npx wrangler d1 migrations apply my-api-db --remote
 ```
 
-Cloudflare 会把尚未执行的 migration 应用到远程 D1。官方文档说明 `apply` 会按顺序应用未执行 migration，并记录 migration 状态；如果 migration 出错，会回滚该次 migration。
+Cloudflare applies all pending migrations to your remote D1 database. According to the official docs, `apply` runs unapplied migrations in order and records migration state; if a migration fails, that migration is rolled back.
 
-然后部署 Worker：
+Then deploy the Worker:
 
 ```bash
 npx wrangler deploy
 ```
 
-最终：
+Here is the complete end-to-end picture:
 
 ```
                  Git
@@ -782,19 +764,19 @@ npx wrangler deploy
 
 ---
 
-# **十六、所以到底谁负责什么？**
+# **16. Who Is Responsible for What?**
 
-这是最值得记住的一张表：
+This is the single table most worth committing to memory:
 
-| **工具** | **负责什么** |
-| --- | --- |
-| **Drizzle Schema** | 描述数据库结构 |
-| **Drizzle Kit** | Schema → SQL Migration |
-| **Wrangler** | 管理/部署 Cloudflare |
-| **D1** | 存数据 |
-| **Drizzle ORM** | Worker 中查询 D1 |
+| **Tool**           | **Responsibility**                       |
+| ------------------ | ---------------------------------------- |
+| **Drizzle Schema** | Describes the database structure         |
+| **Drizzle Kit**    | Schema → SQL Migration                   |
+| **Wrangler**       | Manages and deploys Cloudflare resources |
+| **D1**             | Stores the data                          |
+| **Drizzle ORM**    | Queries D1 inside the Worker             |
 
-也就是：
+In diagram form:
 
 ```
                 TypeScript
@@ -818,9 +800,9 @@ npx wrangler deploy
 
 ---
 
-# **十七、一个非常重要的区别：`generate`、`push`、`migrate`**
+# **17. A Crucial Distinction: `generate`, `push`, and `migrate`**
 
-Drizzle 有三个命令特别容易搞混。
+Drizzle has three commands that are very easy to mix up.
 
 ### **`generate`**
 
@@ -828,11 +810,11 @@ Drizzle 有三个命令特别容易搞混。
 npx drizzle-kit generate
 ```
 
-意思：
+Meaning:
 
-**根据 Schema 生成 migration 文件。**
+**Generate migration files from your schema.**
 
-不会直接修改数据库。
+It does not modify the database directly.
 
 ---
 
@@ -842,13 +824,13 @@ npx drizzle-kit generate
 npx drizzle-kit push
 ```
 
-意思更接近：
+Meaning:
 
-**把当前 Schema 直接推到数据库。**
+**Push the current schema directly to the database.**
 
-适合快速实验、开发阶段快速迭代；Drizzle 官方也明确把 `push` 定位为快速测试 schema 的方式。
+This is great for quick experiments and rapid iteration during development; Drizzle's official docs explicitly position `push` as a way to prototype and test schemas quickly.
 
-生产环境我一般不建议把它作为主要 migration 流程。
+For production, I generally do not recommend using it as your primary migration workflow.
 
 ---
 
@@ -858,41 +840,39 @@ npx drizzle-kit push
 npx drizzle-kit migrate
 ```
 
-意思：
+Meaning:
 
-**执行 Drizzle 生成的 migration。**
+**Execute the migrations generated by Drizzle.**
 
-不过对于我们这个 Cloudflare D1 + Wrangler 项目，我更倾向于让：
+However, for a Cloudflare D1 + Wrangler project like this one, I prefer letting:
 
 ```bash
 npx drizzle-kit generate
 ```
 
-负责**生成 migration**
-
-然后：
+handle **generating migrations**, and letting:
 
 ```bash
 npx wrangler d1 migrations apply
 ```
 
-负责**把 migration 应用到 D1**。
+handle **applying migrations to D1**.
 
-这样 Cloudflare 的 D1 migration 生命周期由 Wrangler 管理，会更清晰。Cloudflare 自己的 D1 migration 系统也提供本地/远程 apply。
+That way Wrangler owns the D1 migration lifecycle, which keeps things much cleaner. Cloudflare's built-in D1 migration system also handles both local and remote applies out of the box.
 
 ---
 
-# **十八、我推荐的实际工作流**
+# **18. My Recommended Workflow**
 
-以后你可以形成肌肉记忆：
+Over time, you can turn this into muscle memory:
 
-### **第一次**
+### **Initial Setup**
 
 ```bash
 npx wrangler d1 create my-api-db
 ```
 
-然后：
+Then configure:
 
 ```
 schema.ts
@@ -902,71 +882,71 @@ drizzle.config.ts
 
 ---
 
-### **每次修改数据库**
+### **Every Time You Change the Schema**
 
 ```
-① 修改 schema.ts
+1. Edit schema.ts
 
         ↓
 
-② generate
+2. Generate migration
 
 npx drizzle-kit generate --name add-something
 
         ↓
 
-③ 查看 migration.sql
+3. Inspect migration.sql
 
         ↓
 
-④ 本地执行
+4. Apply locally
 
 npx wrangler d1 migrations apply my-api-db --local
 
         ↓
 
-⑤ wrangler dev 测试
+5. Test with wrangler dev
 
         ↓
 
-⑥ commit
+6. Commit
 ```
 
-最后上线：
+And when you are ready to ship:
 
 ```
-⑦
+7.
 
 npx wrangler d1 migrations apply my-api-db --remote
 
         ↓
 
-⑧
+8.
 
 npx wrangler deploy
 ```
 
 ---
 
-# **十九、还有一个生产级细节**
+# **19. One More Production Detail**
 
-如果你有：
+If you have both:
 
 ```
 staging
 production
 ```
 
-**不要让它们共用一个 D1。**
+**Do not let them share a single D1 database.**
 
-最好：
+Instead, create two separate databases:
 
 ```
 my-api-staging-db
 my-api-production-db
 ```
 
-然后：
+Then:
 
 ```
                  schema.ts
@@ -984,7 +964,7 @@ my-api-production-db
       staging D1          production D1
 ```
 
-Migration 文件是同一套：
+Both environments use the exact same migration files:
 
 ```
 migrations/
@@ -993,25 +973,25 @@ migrations/
 └── 0002_add-phone/
 ```
 
-只是分别应用到不同数据库。
+You just apply them to each database independently.
 
-这样你的**数据库结构版本是一致的，但数据完全隔离**。
+That way, your **schema versions stay in sync while your data remains completely isolated**.
 
 ---
 
-## **最后，你现在应该建立这个认知**
+## **Final Mental Model**
 
-以前你理解的是：
+Previously, your mental model might have been:
 
 ```
-我手写 SQL
-   ↓
-Wrangler
-   ↓
-D1
+Hand-written SQL
+       ↓
+    Wrangler
+       ↓
+       D1
 ```
 
-用了 Drizzle 后变成：
+With Drizzle, it becomes:
 
 ```
         TypeScript
@@ -1028,7 +1008,7 @@ D1
            D1
 ```
 
-而运行时又是另一条线路：
+While at runtime, requests follow a separate path:
 
 ```
 HTTP Request
@@ -1044,6 +1024,6 @@ Cloudflare Worker
      D1
 ```
 
-**“Schema 管结构、Drizzle Kit 管 migration、Wrangler 管 Cloudflare、Drizzle ORM 管查询”**——把这四句话记住，整个架构就不会乱。
+**"Schema owns the structure, Drizzle Kit owns migrations, Wrangler owns Cloudflare, and Drizzle ORM owns queries."** Keep those four responsibilities straight and the architecture will never feel messy.
 
-我建议直接做一个**`staging + production + GitHub Actions` 的完整项目**。那时可以把 migration 放进 CI/CD，做到 `git push → 自动部署 staging → 测试 → production`，这才是真正用于生产时的样子。
+As a next step, I recommend building a complete **`staging + production + GitHub Actions`** setup. Once you wire migrations into CI/CD — `git push → auto-deploy staging → test → production` — you have what a real production workflow looks like.

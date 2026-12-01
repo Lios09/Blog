@@ -22,6 +22,37 @@ const nextConfig: NextConfig = {
       : undefined,
   typedRoutes: true,
   output: "standalone",
+  async redirects() {
+    return [
+      {
+        source: "/zh",
+        destination: "/zh/blog",
+        permanent: false,
+      },
+      {
+        source: "/en/blog",
+        destination: "/blog",
+        permanent: true,
+      },
+      {
+        source: "/en/blog/:slug((?!opengraph-image|twitter-image)[^/]+)",
+        destination: "/blog/:slug",
+        permanent: true,
+      },
+    ];
+  },
+  async rewrites() {
+    return [
+      {
+        source: "/blog",
+        destination: "/en/blog",
+      },
+      {
+        source: "/blog/:path*",
+        destination: "/en/blog/:path*",
+      },
+    ];
+  },
   env: {
     BUILD_TIMESTAMP: new Date().toISOString(),
   },

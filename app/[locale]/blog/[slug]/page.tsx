@@ -5,8 +5,16 @@ import { PostContent } from "@/components/blog/post-content";
 import { PostHeader } from "@/components/blog/post-header";
 import { RelatedPosts } from "@/components/blog/related-posts";
 import { TableOfContents } from "@/components/blog/table-of-contents";
-import { getAllPosts, getPostBySlug } from "@/content";
+import {
+  getAllPosts,
+  getAvailablePostLocales,
+  getBlogPath,
+  getPostBySlug,
+  isPostLocale,
+  SUPPORTED_LOCALES,
+} from "@/content";
 import { getRelatedPosts } from "@/content/related";
+import { buildPostMetadata } from "@/lib/blog/metadata";
 
 function postContainsMath(source: string) {
   const prose = source.replace(/```[\s\S]*?```/g, "").replace(/`[^`\n]*`/g, "");
@@ -18,62 +26,49 @@ function postContainsMath(source: string) {
 
 interface Props {
   params: Promise<{
+    locale: string;
     slug: string;
   }>;
 }
 
 export function generateStaticParams() {
-  return getAllPosts().map((post) => ({
-    slug: post.slug,
-  }));
+  return SUPPORTED_LOCALES.flatMap((locale) =>
+    getAllPosts(locale).map((post) => ({
+      locale,
+      slug: post.slug,
+    })),
+  );
 }
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
-  const { slug } = await params;
+  const { locale, slug } = await params;
 
-  const post = getPostBySlug(slug);
-
-  if (!post) {
+  if (!isPostLocale(locale)) {
     return {};
   }
 
-  return {
-    title: post.metadata.title,
-    description: post.metadata.description,
-    alternates: {
-      canonical: `/blog/${slug}`,
-      types: {
-        "application/rss+xml": "/rss",
-      },
-    },
-    openGraph: {
-      type: "article",
-      title: post.metadata.title,
-      description: post.metadata.description,
-      publishedTime: post.metadata.date.toISOString(),
-      modifiedTime: post.metadata.updated?.toISOString(),
-      tags: post.metadata.tags,
-    },
-    twitter: {
-      card: "summary_large_image",
-      title: post.metadata.title,
-      description: post.metadata.description,
-    },
-  };
+  return buildPostMetadata(slug, locale);
 }
 
 export default async function PostPage({ params }: Props) {
-  const { slug } = await params;
+  const { locale, slug } = await params;
 
-  const post = getPostBySlug(slug);
+  if (!isPostLocale(locale)) {
+    notFound();
+  }
+
+  const post = getPostBySlug(slug, locale);
 
   if (!post) {
     notFound();
   }
 
-  const allPosts = getAllPosts();
-
+  const allPosts = getAllPosts(locale);
   const relatedPosts = getRelatedPosts(post, allPosts);
+  const otherLocale = locale === "zh" ? "en" : "zh";
+  const alternateHref = getAvailablePostLocales(slug).includes(otherLocale)
+    ? getBlogPath(otherLocale, slug)
+    : null;
   const mathStyles = postContainsMath(post.content)
     ? await import("@/components/mdx/katex-styles").then(({ KatexStyles }) => (
         <KatexStyles />
@@ -87,7 +82,7 @@ export default async function PostPage({ params }: Props) {
           {mathStyles}
           <div className="grid lg:gap-6">
             <article className="min-w-0 max-w-3xl">
-              <PostHeader post={post} />
+              <PostHeader post={post} alternateHref={alternateHref} />
 
               <div className="mt-12">
                 <PostContent source={post.content} />
