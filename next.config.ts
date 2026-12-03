@@ -44,26 +44,28 @@ const nextConfig: NextConfig = {
     ];
   },
   async rewrites() {
-    return [
-      {
-        source: "/:path",
-        has: [
-          {
-            type: "host",
-            value: "blog.mizenix.com",
-          },
-        ],
-        destination: "/blog/:path",
-      },
-      {
-        source: "/blog",
-        destination: "/en/blog",
-      },
-      {
-        source: "/blog/:path",
-        destination: "/en/blog/:path",
-      },
-    ];
+    return {
+      beforeFiles: [
+        {
+          source: "/",
+          has: [{ type: "host", value: "blog.mizenix.com" }],
+          destination: "/en/blog",
+        },
+        {
+          source: "/:path*",
+          has: [{ type: "host", value: "blog.mizenix.com" }],
+          destination: "/en/blog/:path*",
+        },
+        {
+          source: "/blog",
+          destination: "/en/blog",
+        },
+        {
+          source: "/blog/:path*",
+          destination: "/en/blog/:path*",
+        },
+      ],
+    };
   },
   env: {
     BUILD_TIMESTAMP: new Date().toISOString(),
