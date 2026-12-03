@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 620" width="980" height="620" role="img" aria-labelledby="title desc">
+  <title id="title">React 19.3 ViewTransition and Suspense Coordination Pipeline</title>
+  <desc id="desc">Architecture diagram illustrating how React 19.3 separates urgent updates from Transition updates, attaches addTransitionType markers, coordinates Suspense fallback reveal with update="auto" default="none", and holds View Transition commits until suspended data, images, and stylesheets inside ViewTransition finish loading.</desc>
+  <defs>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#059669"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#d97706"/>
+    </marker>
+  </defs>
+
+  <rect width="980" height="620" fill="#f8fafc"/>
+
+  <g font-family="Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif">
+    <!-- Header -->
+    <text x="490" y="36" text-anchor="middle" font-size="20" font-weight="700" fill="#0f172a">React 19.3: &lt;ViewTransition&gt; + &lt;Suspense&gt; Commit &amp; Resource Barrier</text>
+    <text x="490" y="58" text-anchor="middle" font-size="13" fill="#475569">Urgent updates commit synchronously without animation; Transitions coordinate DOM snapshots, CSS types, and asset readiness</text>
+
+    <!-- Lane Split Top -->
+    <rect x="32" y="80" width="916" height="122" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+    <text x="52" y="104" font-size="13" font-weight="700" fill="#334155" letter-spacing="0.4">1. UPDATE LANE CLASSIFICATION (INDEPENDENT TRANSITION RENDERING #37290)</text>
+
+    <!-- Urgent Lane -->
+    <rect x="52" y="118" width="410" height="68" rx="8" fill="#fef2f2" stroke="#fca5a5" stroke-width="1.5"/>
+    <text x="70" y="142" font-size="13.5" font-weight="700" fill="#b91c1c">Urgent Update (direct setState / typing)</text>
+    <text x="70" y="163" font-size="12" fill="#334155">Bypasses document.startViewTransition() → immediate DOM commit</text>
+    <text x="70" y="178" font-size="11.5" fill="#64748b">Preserves zero-latency responsiveness for user input</text>
+
+    <!-- Transition Lane -->
+    <rect x="490" y="118" width="438" height="68" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>
+    <text x="508" y="142" font-size="13.5" font-weight="700" fill="#1d4ed8">Transition Update (startTransition / useDeferredValue / Suspense reveal)</text>
+    <text x="508" y="163" font-size="12" fill="#334155">Rendered independently; carries addTransitionType('next') metadata</text>
+    <text x="508" y="178" font-size="11.5" fill="#64748b">Triggers View Transition classification: enter | exit | update | share</text>
+
+    <!-- Arrow down from Transition Lane -->
+    <line x1="709" y1="202" x2="709" y2="232" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
+
+    <!-- Middle: Suspense + ViewTransition State Machine -->
+    <rect x="32" y="236" width="916" height="206" rx="12" fill="#ffffff" stroke="#2563eb" stroke-width="1.8"/>
+    <text x="52" y="262" font-size="13" font-weight="700" fill="#1d4ed8" letter-spacing="0.4">2. COORDINATED SUSPENSE REVEAL (&lt;ViewTransition update="auto" default="none"&gt;)</text>
+
+    <!-- Stage A: Trigger -->
+    <rect x="52" y="282" width="196" height="136" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+    <text x="150" y="306" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">A. Transition Mounts</text>
+    <text x="68" y="328" font-size="11.5" fill="#334155">• Child suspends (cold cache)</text>
+    <text x="68" y="346" font-size="11.5" fill="#334155">• default="none" suppresses</text>
+    <text x="76" y="362" font-size="11.5" fill="#334155">enter fade on fallback</text>
+    <rect x="68" y="376" width="164" height="28" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
+    <text x="150" y="394" text-anchor="middle" font-size="11.5" font-weight="700" fill="#92400e">Fallback paints instantly</text>
+
+    <line x1="250" y1="350" x2="288" y2="350" stroke="#d97706" stroke-width="2" marker-end="url(#arrow-amber)"/>
+
+    <!-- Stage B: Asset Barrier -->
+    <rect x="292" y="282" width="264" height="136" rx="10" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.8"/>
+    <text x="424" y="306" text-anchor="middle" font-size="13" font-weight="700" fill="#92400e">B. Unified Suspense Asset Barrier</text>
+    <text x="308" y="328" font-size="11.5" fill="#334155">Inside &lt;ViewTransition&gt;, Suspense waits for:</text>
+    <text x="308" y="348" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="#0f172a">1. Data Promise  use(fetchData())</text>
+    <text x="308" y="366" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="#0f172a">2. Image decode  &lt;img src={...} /&gt;</text>
+    <text x="308" y="384" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="#0f172a">3. Font / Style  &lt;style href={...}&gt;</text>
+    <text x="308" y="405" font-size="11" fill="#78350f">Eliminates staggered pop-in / FOUT flicker</text>
+
+    <line x1="558" y1="350" x2="596" y2="350" stroke="#059669" stroke-width="2" marker-end="url(#arrow-emerald)"/>
+
+    <!-- Stage C: Browser View Transition -->
+    <rect x="600" y="282" width="328" height="136" rx="10" fill="#ecfdf5" stroke="#10b981" stroke-width="1.8"/>
+    <text x="764" y="306" text-anchor="middle" font-size="13" font-weight="700" fill="#065f46">C. Snapshot Diff &amp; Animated Reveal</text>
+    <text x="616" y="328" font-size="11.5" fill="#1e293b">1. Capture old snapshot (Fallback DOM)</text>
+    <text x="616" y="346" font-size="11.5" fill="#1e293b">2. Commit resolved tree + apply CSS types:</text>
+    <text x="628" y="364" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="#047857">:active-view-transition-type(next)</text>
+    <text x="616" y="383" font-size="11.5" fill="#1e293b">3. Run update="auto" cross-fade or WAAPI</text>
+    <text x="616" y="402" font-size="11" fill="#065f46">Warm cache? Never suspends → instant mount!</text>
+
+    <!-- Bottom: Classification Matrix -->
+    <rect x="32" y="462" width="916" height="132" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+    <text x="52" y="486" font-size="13" font-weight="700" fill="#334155" letter-spacing="0.4">3. AUTOMATIC TREE-DIFF ANIMATION DISPATCH</text>
+
+    <rect x="52" y="502" width="206" height="74" rx="8" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.2"/>
+    <text x="66" y="523" font-size="12.5" font-weight="700" fill="#1d4ed8">enter</text>
+    <text x="66" y="542" font-size="11.5" fill="#334155">&lt;ViewTransition&gt; mounted</text>
+    <text x="66" y="559" font-size="11" fill="#64748b">Callback: onEnter(instance)</text>
+
+    <rect x="274" y="502" width="206" height="74" rx="8" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.2"/>
+    <text x="288" y="523" font-size="12.5" font-weight="700" fill="#b91c1c">exit</text>
+    <text x="288" y="542" font-size="11.5" fill="#334155">&lt;ViewTransition&gt; unmounted</text>
+    <text x="288" y="559" font-size="11" fill="#64748b">Callback: onExit(instance)</text>
+
+    <rect x="496" y="502" width="206" height="74" rx="8" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.2"/>
+    <text x="510" y="523" font-size="12.5" font-weight="700" fill="#059669">update</text>
+    <text x="510" y="542" font-size="11.5" fill="#334155">Children layout / content diff</text>
+    <text x="510" y="559" font-size="11" fill="#64748b">Callback: onUpdate(instance)</text>
+
+    <rect x="718" y="502" width="210" height="74" rx="8" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.2"/>
+    <text x="732" y="523" font-size="12.5" font-weight="700" fill="#7c3aed">share</text>
+    <text x="732" y="542" font-size="11.5" fill="#334155">Same name unmounted + mounted</text>
+    <text x="732" y="559" font-size="11" fill="#64748b">Shared-element hero morph</text>
+  </g>
+</svg>

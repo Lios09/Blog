@@ -1,0 +1,187 @@
+---
+title: "React 19.3 运行时原语深度剖析：ViewTransition 与 Suspense 协同、FragmentInstance 及 use(browser())"
+description: "React 19.3 正式稳定了 <ViewTransition> 与 Fragment Refs，新增面向 SSR 短路的 use(browser())，原生透传 Trusted Types 防护 DOM XSS，支持在 Server Components 中直接渲染客户端 <Context>，并解耦了并发 Transition 的渲染纠缠。"
+date: "2026-12-02"
+author: "Lios09"
+tags:
+  - react
+  - react-19
+  - frontend
+  - ssr
+  - suspense
+  - web-platform
+category: "Development"
+published: true
+featured: false
+---
+
+## 1. 贯穿 React 19.3 的一条底层主线
+
+表面上看，[React 19.3](https://react.dev/blog/2026/09/09/react-19-3)（2026 年 9 月 9 日发布）包含了一组看似分散的新特性：`<ViewTransition>`、`Fragment Refs`、`use(browser())`、`Trusted Types` 支持，以及 Server Components 直接渲染 `<Context>`。但把它们放进调度器与提交管线里一起看，主线非常清晰：**React 正在系统性地消除并发 Fiber 模型与原生浏览器能力之间最后的阻抗失配。**
+
+过去，凡是涉及视图过渡动画、对第三方子树挂载 DOM Observer、客户端专属分支渲染，或启用严格 CSP Trusted Types，开发者往往不得不跳出 React 调度模型——靠 `useEffect` 挂载标志位、额外包裹 `<div>`、手动调用 `document.startViewTransition()`，或写一层毫无逻辑的 `Provider` 胶水组件。React 19.3 把这些逃生舱统一收编进了协调器与提交阶段，同时在底层完成了一项极其关键的调度升级：**独立渲染并发 Transition**（`#37290`），让一个较慢的 Transition 不再与其他无关 Transition 纠缠在一起互相阻塞。
+
+## 2. `<ViewTransition>`：基于并发车道的声明式快照编排
+
+在并发 UI 框架里手动调用浏览器的 View Transition API 非常脆弱：你必须准确区分哪些状态更新需要动画、在正确的微任务时机截取旧快照，同时还要确保用户输入等高优交互不被动画锁死。
+
+React 19.3 的 `<ViewTransition>` 将动画严格绑定在 **Transition 优先级更新**（`startTransition`、`<Suspense>` 揭示、`useDeferredValue`）上，而紧急更新则直接同步提交 DOM，完全绕过动画：
+
+![React 19.3 ViewTransition 与 Suspense 协调管线](/posts/react19-3-primitives/view-transition-suspense.zh.svg)
+
+### 2.1 基于 Fiber 树变更的自动分派与 `addTransitionType`
+
+在提交阶段，React 会比对前后两棵树中每个 `<ViewTransition>` 边界的变化，自动分派四类动画之一：
+
+- **`enter`** / **`exit`**：边界挂载入树或从树中卸载。
+- **`update`**：边界保持挂载，但内部子节点的内容、样式或布局发生变化。
+- **`share`**：同名 `<ViewTransition name="...">` 在同一次 Transition 中于一处卸载并在另一处挂载，自动触发跨位置共享元素形变。
+
+当同一个目标状态对应不同的用户意图（例如轮播图向前翻到第 3 页 vs. 向后翻到第 3 页）时，可以通过 `addTransitionType()` 为当前 Transition 注入语义类型：
+
+```tsx
+import {
+  ViewTransition,
+  addTransitionType,
+  startTransition,
+  useState,
+} from "react";
+
+export function Carousel({ slides }: { slides: React.ReactNode[] }) {
+  const [index, setIndex] = useState(0);
+
+  const step = (delta: number, type: "next" | "previous") => {
+    startTransition(() => {
+      addTransitionType(type);
+      setIndex((i) => (i + delta + slides.length) % slides.length);
+    });
+  };
+
+  return (
+    <ViewTransition
+      enter={{ next: "from-right", previous: "from-left" }}
+      exit={{ next: "to-left", previous: "to-right" }}
+    >
+      <div key={index}>{slides[index]}</div>
+    </ViewTransition>
+  );
+}
+```
+
+React 会把注册的类型同步暴露为浏览器的原生视图过渡类型，让你可以在 CSS 中通过 `:active-view-transition-type(next)` 精确限定动画规则；如果需要命令式控制，也可以通过 `onEnter`、`onExit`、`onUpdate`、`onShare` 回调直接调用 Web Animations API。
+
+### 2.2 与 Suspense 协同及统一资源加载屏障
+
+19.3 中工程价值最高的组合是 `<ViewTransition>` + `<Suspense>`。如果只是粗暴地用 `<ViewTransition>` 包住 `<Suspense>`，Fallback 首次出现会缓慢淡入、命中缓存的子树二次切换也会多余地重播动画，反而拖慢交互体感。
+
+[React 19.3 官方文档](https://react.dev/blog/2026/09/09/react-19-3)总结了三条明确的交互不变量：
+
+1. **Fallback 必须零动画即时出现**，第一时间响应点击。
+2. 只有 **Fallback 切换为最终内容**（`update`）时才执行过渡动画。
+3. **未挂起的已缓存子树必须瞬时渲染**，不做多余淡入淡出。
+
+这三条不变量只需一组属性即可声明式收敛：
+
+```tsx
+<ViewTransition update="auto" default="none">
+  <Suspense fallback={<ProfileSkeleton />}>
+    <ProfileCard resources={resources} />
+  </Suspense>
+</ViewTransition>
+```
+
+更进一步，`<ViewTransition>` 还充当了**显式资源屏障**：包裹在 `<ViewTransition>` + `<Suspense>` 内部的 `<img>` 与 `<style href={...} precedence="default">` 字体样式表在加载完成前会主动触发 Suspense。这样就不会再出现「文字先出来 → 80ms 后字体闪烁跳变 → 200ms 后图片撑开布局」的割裂感，而是等数据、图片与字体全部就绪后，通过一次干净的动画统一揭示。
+
+## 3. `FragmentInstance`：零包裹节点的兄弟 DOM 群组控制
+
+长期以来，想给一组没有单一父节点的兄弟组件绑定 `IntersectionObserver`、`ResizeObserver`、焦点管理或事件监听，工程上总要二选一：要么套一层多余的 `<div>`（破坏 CSS Grid / Flex 布局或语义化结构），要么强迫每个子组件都暴露并透传 `ref`（对第三方组件库往往不可行）。
+
+React 19.3 正式稳定了 **Fragment Refs**：直接给 `<Fragment>` 传入 `ref`，即可拿到 `FragmentInstance` 实例，在不改变任何真实 DOM 拓扑的前提下把一组子节点当作虚拟整体来操作。
+
+![React 19.3 use(browser()) SSR 边界短路与 FragmentInstance 虚拟组 DOM 模型](/posts/react19-3-primitives/browser-hydration-and-fragment-ref.zh.svg)
+
+```tsx
+import { Fragment, useEffect, useRef } from "react";
+
+export function InView({
+  onChange,
+  children,
+}: {
+  onChange: (visible: boolean) => void;
+  children: React.ReactNode;
+}) {
+  const fragmentRef = useRef<React.FragmentInstance | null>(null);
+
+  useEffect(() => {
+    const instance = fragmentRef.current;
+    if (!instance) return;
+
+    const observer = new IntersectionObserver((entries) => {
+      onChange(entries.some((e) => e.isIntersecting));
+    });
+
+    instance.observeUsing(observer);
+    return () => {
+      instance.unobserveUsing(observer);
+      observer.disconnect();
+    };
+  }, [onChange]);
+
+  return <Fragment ref={fragmentRef}>{children}</Fragment>;
+}
+```
+
+`FragmentInstance` 的 API 边界设计得非常克制：
+
+| 能力域     | `FragmentInstance` 方法                                                      | 作用范围与遍历语义                                                             |
+| :--------- | :--------------------------------------------------------------------------- | :----------------------------------------------------------------------------- |
+| 事件委托   | `addEventListener`、`removeEventListener`、`dispatchEvent`                   | 作用于首层 DOM 子节点（`#36047` 按 DOM 规范标准化了 capture 参数避免监听泄漏） |
+| 观察器     | `observeUsing`、`unobserveUsing`                                             | 接入 `IntersectionObserver` / `ResizeObserver`，自动跟随子节点挂载与卸载       |
+| 焦点管理   | `focus`、`focusLast`、`blur`                                                 | 在嵌套后代节点间按深度优先顺序移动焦点                                         |
+| 几何与滚动 | `getClientRects`、`getRootNode`、`compareDocumentPosition`、`scrollIntoView` | 作用于首层 DOM 子节点                                                          |
+
+借助这套原语，组件库可以在完全不侵入子组件实现、不污染 DOM 层级的情况下，提供曝光埋点、视口懒加载、无障碍焦点组等高复用抽象。
+
+## 4. `use(browser())`：把客户端专属渲染纳入 Suspense 原语
+
+在 SSR 应用中，依赖浏览器环境的组件（例如读取 `localStorage`、本地时区 `Intl.DateTimeFormat().resolvedOptions().timeZone` 或视口尺寸）过去主要靠两种有缺陷的惯用法：
+
+- `useState(false)` + `useEffect(() => setMounted(true), [])`：强迫客户端先按占位态水合提交一次，再在 Passive Effect 里触发二次重渲染瀑布流；而且 React 19.3 的 Strict Mode 现在会在**水合阶段也双次调用 Effect**（`#35961`），让这种补丁写法暴露出更多副作用噪音。
+- `typeof window !== "undefined"` 分支判断：极易导致服务端与客户端首帧 HTML 不一致，触发水合报错。
+
+React 19.3 在 `react-dom` 中提供了原生原语 `browser()`，配合 `use(browser())` 使用：
+
+```tsx
+import { use } from "react";
+import { browser } from "react-dom";
+
+function useBrowserQuery<T>(key: string, options: { initialData?: T }) {
+  // 遵循 use() 语义，允许在条件语句或早返回之后调用
+  if (options.initialData === undefined) {
+    use(browser());
+  }
+  return useQuery(key, options);
+}
+```
+
+在服务端渲染时，`use(browser())` 会主动**触发 Suspense 挂起**，将最近的 `<Suspense>` fallback 写入首屏 HTML；进入客户端水合后，`use(browser())` 不会挂起而是直接放行，组件一步渲染出真正的浏览器端 UI，同时天然融入 `<Suspense>` 与 `<ViewTransition>` 的编排体系。由于 `use()` 支持条件调用，只要上游传入了 `initialData` 或 `defaultValue`，组件就能正常参与 SSR，仅在真正缺少服务端数据时才优雅退回客户端接管。
+
+## 5. 安全加固、RSC 工程体验与调度器演进
+
+除上述三大核心原语外，React 19.3 还有三项直击生产痛点的底层改进：
+
+1. **原生透传 `Trusted Types`**：当站点启用 `Content-Security-Policy: require-trusted-types-for 'script'` 时，浏览器要求向 `innerHTML` 等 DOM 注入点传入经过策略清洗的类型化对象（`TrustedHTML`、`TrustedScript`、`TrustedScriptURL`）。过去 React 会统一用 `'' + value` 强制转字符串，直接剥离了受信任类型并触发 CSP 拦截。19.3 移除了这一强制转换，让受信任对象原样直达 DOM 节点，使严格 Trusted Types 策略真正可用。
+2. **Server Components 直接渲染 `<Context>`**：虽然 Server Components 仍不能调用 `createContext`，但现在可以直接从 `'use client'` 模块导入 `<Context>` 并渲染 `<UserContext value={currentUser}>{children}</UserContext>`，彻底告别只负责转发 prop 的 `UserProvider` 样板包装层。
+3. **独立 Transition 渲染（`#37290`）与 Flight 协议增强**：多个并发 Transition 不再被迫合并进同一次渲染，慢操作不会拖垮无关交互；同时 `react-server` 支持向客户端透传 `Error.cause`（`#35810`）与 `AggregateError.errors`（`#36156`），并在 Flight 协议中补齐了 `<Activity>` 支持（`#34697`）。
+
+## 6. 升级与落地清单
+
+- **优先使用官方 Codemod**：如果此前在 Canary 版本中试用过实验性 View Transitions 或 `browser` API，可以直接运行 `npx codemod react-19-3-migration-recipe`（详见 [reactjs/react.dev#8661](https://github.com/reactjs/react.dev/issues/8661)）批量迁移稳定 API。
+- **排查水合期 Effect**：由于 `#35961` 在开发态 Strict Mode 下开启了水合期 Effect 双次调用，建议把旧的 `mounted` 标志位逐步替换为 `use(browser())`，并核查残留 Effect 的清理幂等性。
+- **克制使用 `<ViewTransition>`**：包裹 `<Suspense>` 时优先使用 `update="auto" default="none"` 以避免缓存命中场景的视觉拖沓；同时注意 `<ViewTransition>` 目前仅面向 DOM 环境，React Native 支持仍在推进中。
+
+## 参考
+
+- [React 19.3 官方发布公告（The React Team，2026-09-09）](https://react.dev/blog/2026/09/09/react-19-3)
+- [React 官方博客索引](https://react.dev/blog)
+- [reactjs/react.dev#8661：Feature React 19.3 codemods across docs, blog, and changelog](https://github.com/reactjs/react.dev/issues/8661)

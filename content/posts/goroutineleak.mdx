@@ -1,0 +1,178 @@
+---
+title: "Repurposing GC Reachability to Catch Partial Deadlocks: Inside Go 1.27's goroutineleak Profiler"
+description: "Go 1.27 ships the goroutineleak profiler in runtime/pprof and net/http/pprof. Rather than sampling stacks or guessing from goroutine counts, it adapts Go's tri-color mark-and-sweep GC to compute an inductive liveness fixpoint LIVE+(g)—pinpointing permanently blocked goroutines in production with near-zero false positives, while carrying sharp boundaries around memory overreach, O(n²) daisy-chains, and non-channel blocking."
+date: "2026-12-01"
+author: "Lios09"
+tags:
+  - go
+  - runtime
+  - gc
+  - concurrency
+  - profiling
+  - debugging
+category: "Development"
+published: true
+featured: false
+---
+
+## 1. Why Existing Goroutine Diagnostics Miss Production Leaks
+
+Go's runtime already catches **global deadlocks**—when every goroutine in the process is blocked—by crashing immediately. In production services, global deadlocks are rare. The far more common failure mode is a **partial deadlock** (goroutine leak): a subset of goroutines parks forever on channels or `sync` primitives while the rest of the service keeps serving requests. Each leaked goroutine retains its stack and whatever heap subgraph its local variables reference, steadily inflating memory footprint and forcing the garbage collector to burn extra CPU—especially under tight `GOMEMLIMIT` budgets.
+
+Until Go 1.27, engineers had three imperfect tools:
+
+| Approach                                        | Strength                              | Structural Blind Spot                                                                                   |
+| :---------------------------------------------- | :------------------------------------ | :------------------------------------------------------------------------------------------------------ |
+| Unit-test guards (`goleak`, `testing/synctest`) | High precision in deterministic tests | Cannot observe production traffic, rare interleavings, or cross-service timing                          |
+| Standard `goroutine` pprof profile              | Always available in production        | Cannot distinguish legitimately parked goroutines (e.g., high concurrency) from permanently leaked ones |
+| Manual heap / goroutine trend alerts            | Catches large, fast-growing leaks     | Slow leaks slip through for months; root-cause still requires manual stack forensics                    |
+
+Previewed behind `GOEXPERIMENT=goroutineleakprofile` in Go 1.26 and promoted to GA in Go 1.27 ([Go Turns 17](https://go.dev/blog/17years), [Goroutine Leak Profiles](https://go.dev/blog/goroutine-leak-profiles)), the `goroutineleak` profiler closes this gap. Originating from a collaboration between Aarhus University, Washington University in St. Louis, and Uber (_"Dynamic Partial Deadlock Detection and Recovery via Garbage Collection"_, [Saioc et al., ASPLOS 2025](https://par.nsf.gov/servlets/purl/10585948)), it reframes partial deadlock detection as a **graph reachability problem** that the garbage collector already knows how to solve.
+
+## 2. Formalizing Liveness as a Least Fixpoint
+
+When is a blocked goroutine _provably_ unrecoverable? Suppose goroutine $g$ is blocked on a set of concurrency primitives $B(g)$ (a single channel for send/receive, multiple channels for a blocking `select`, or a `sync` primitive). For $g$ to ever make progress again, some _other_ goroutine that is still live must eventually perform a complementary operation on at least one primitive $p \in B(g)$—which requires holding a memory reference to $p$.
+
+The ASPLOS 2025 paper formalizes this as an inductive predicate, **reachable liveness** $\text{LIVE}^+(g)$:
+
+1. **Base case**: If $g$ is not blocked on a tracked concurrency primitive ($B(g) = \emptyset$, including runnable goroutines and goroutines blocked in syscalls or I/O), then $\text{LIVE}^+(g)$ holds.
+2. **Inductive step**: If there exists another goroutine $g'$ such that $\text{LIVE}^+(g')$ holds and $g'$ can transitively reach some primitive $p \in B(g)$ in memory (or $p$ is reachable from global roots), then $\text{LIVE}^+(g)$ holds.
+
+$\text{LIVE}^+$ is defined as the **least fixpoint** satisfying these two rules. Any goroutine $g$ for which $\text{LIVE}^+(g)$ does not hold has no reachable unblocker anywhere in the program—it is classified as leaked.
+
+Two theoretical properties govern every practical trade-off that follows:
+
+- **Soundness holds** ($\text{LIVE}(g) \implies \text{LIVE}^+(g)$): If a goroutine could genuinely unblock in some future execution, some live goroutine must hold a reference to its blocking primitive, so $\text{LIVE}^+(g)$ must be true. Consequently, the profiler produces **near-zero false positives**.
+- **Completeness does not hold** ($\text{LIVE}^+(g) \not\implies \text{LIVE}(g)$): Holding a pointer to a channel does not guarantee a goroutine will ever send or receive on it. False negatives are structurally possible whenever an unused primitive stays reachable.
+
+## 3. How Go 1.27 Adapts the Tri-Color Mark-and-Sweep GC
+
+Go's runtime already runs a concurrent tri-color mark-and-sweep collector (using the Green Tea GC by default since Go 1.26). Computing $\text{LIVE}^+$ requires no separate graph engine—only four surgical adjustments during a GC cycle triggered by a `goroutineleak` profile request ([Goroutine Leak Profiles](https://go.dev/blog/goroutine-leak-profiles)):
+
+![Regular Go GC vs. goroutineleak Inductive Liveness Fixpoint](/posts/goroutineleak/gc-liveness-fixpoint.svg)
+
+1. **Shrink the initial mark roots.** A regular GC treats _every_ goroutine stack (plus globals) as an initial mark root so nothing reachable from a parked stack is ever swept. During a `goroutineleak` cycle, the runtime initially roots **only unblocked goroutines** and globals; goroutines parked on tracked concurrency primitives are withheld.
+2. **Run the standard concurrent mark phase.** Without changing the core tri-color scanner or write barrier, the GC traces all objects transitively reachable from those initial roots—implicitly marking every channel, mutex, wait group, and condition variable accessible to currently live goroutines.
+3. **Iterate to a fixpoint.** When marking drains, the runtime inspects the withheld blocked goroutines. Any goroutine $g$ waiting on at least one primitive that has now been marked is promoted to a mark root, and marking resumes. Each round discovers goroutines unblocked by the previous round until an entire pass promotes zero new goroutines.
+4. **Tag `_Gleaked` and perform a safety rescan.** Every blocked goroutine still unpromoted at the fixpoint is tagged with status `_Gleaked`. Crucially, Go's shipped profiler **does not kill or reclaim leaked goroutines** (unlike the "Recovery" half of the Golf research prototype in ASPLOS 2025). Instead, the runtime adds all `_Gleaked` goroutines as mark roots and runs one final marking pass so the GC's live heap set matches a regular cycle. Once GC finishes, `runtime/pprof` captures a goroutine profile filtered strictly to `_Gleaked` stacks.
+
+Because these extra steps only execute when a `goroutineleak` profile is explicitly requested, **idle overhead is zero**.
+
+## 4. Production Usage & Canonical Leak Patterns
+
+If your service already mounts `net/http/pprof`, the endpoint `/debug/pprof/goroutineleak` is exposed automatically in Go 1.27—no instrumentation or build flags required. You can also query `pprof.Lookup("goroutineleak")` programmatically.
+
+```go
+package main
+
+import (
+	"errors"
+	"log"
+	"net/http"
+	_ "net/http/pprof"
+	"time"
+)
+
+type result struct {
+	val int
+	err error
+}
+
+func processBatch(items []int) ([]int, error) {
+	// Unbuffered channel: if an early error exits the loop below,
+	// all remaining worker goroutines block forever on ch <- ...
+	ch := make(chan result)
+	for _, item := range items {
+		go func(v int) {
+			time.Sleep(10 * time.Millisecond)
+			if v == 5 {
+				ch <- result{err: errors.New("bad item")}
+				return
+			}
+			ch <- result{val: v * 2}
+		}(item)
+	}
+
+	out := make([]int, 0, len(items))
+	for range len(items) {
+		r := <-ch
+		if r.err != nil {
+			return nil, r.err // Early return strands remaining senders
+		}
+		out = append(out, r.val)
+	}
+	return out, nil
+}
+
+func main() {
+	go func() { log.Println(http.ListenAndServe("localhost:6060", nil)) }()
+	for {
+		_, _ = processBatch([]int{1, 2, 3, 4, 5, 6, 7, 8})
+		time.Sleep(time.Second)
+	}
+}
+```
+
+Inspecting the live service with `go tool pprof` isolates the exact leaking send line rather than dumping every parked goroutine in the process:
+
+```bash
+curl -s http://localhost:6060/debug/pprof/goroutineleak > leak.prof
+go tool pprof -list=processBatch leak.prof
+```
+
+Sizing the channel buffer to `make(chan result, len(items))` eliminates the leak.
+
+Beyond early returns, the [official Go blog](https://go.dev/blog/goroutine-leak-profiles) catalogs industrial leaks from CockroachDB, etcd, Kubernetes, and Moby that `goroutineleak` catches directly:
+
+- **Channel/timeout abandonment**: A `select` waits on `<-ch` or `<-ctx.Done()`; when the context cancels first, the worker sending on an unbuffered `ch` leaks permanently.
+- **Unclosed `range ch` or zero-worker deadlocks**: Workers looping `for item := range ch` leak if the producer forgets `close(ch)`; conversely, a producer sending into `ch` leaks if `workers == 0`.
+- **Hidden lifecycle contracts behind interfaces**: A concrete type behind a `Worker` interface spawns a background loop in `Start()` that only exits when `Stop()` closes `done`. Once the caller drops the interface without calling `Stop()`, the background goroutine's `done` channel becomes unreachable and `goroutineleak` flags the exact `select`.
+- **Missing `Unlock` before `break` (CockroachDB)**: Acquiring `sync.Mutex` inside a loop and breaking out on a `closed` flag without unlocking leaks subsequent callers blocked in `mu.Lock()`.
+- **Channel + Mutex lock-order inversion (Kubernetes & Moby)**: Goroutine A holds a `sync.Mutex` and performs a blocking send on an unbuffered channel, while Goroutine B waits to acquire that same mutex before draining or closing the channel. Because neither is runnable and no external live goroutine references either primitive, both are caught simultaneously as a 2-goroutine partial deadlock.
+
+In the [ASPLOS 2025 evaluation](https://par.nsf.gov/servlets/purl/10585948), the Golf prototype detected **94%** of partial deadlocks across 73 microbenchmarks, surfaced **180 of 357** known partial deadlocks across 3,111 Uber Go packages, and caught **252 partial deadlocks** from 3 real bugs in a production Uber microservice within 24 hours.
+
+## 5. Performance Pathologies, False Negatives, and Runtime Caveats
+
+A diagnostic built on GC reachability inherits both the strengths and the blind spots of reachability analysis.
+
+![Cost and Detection Boundaries of Go 1.27 goroutineleak Profiler](/posts/goroutineleak/boundaries-and-costs.svg)
+
+### 5.1 The Daisy-Chain Pathology ($O(n^2)$ Worst Case)
+
+Memory overhead for bookkeeping is negligible, but GC cycle latency during a profile can degrade in a **daisy-chain**: runnable $G_0$ holds primitive $P_1$ blocking $G_1$, which holds $P_2$ blocking $G_2$, up to $G_n$.
+
+1. **Intrinsic serialization**: Proving $G_{i+1}$ is live requires marking memory reachable from $G_i$ first, forcing $n$ sequential marking rounds.
+2. **Quadratic inspection**: In the current runtime implementation, the end of each marking round scans all remaining withheld blocked goroutines, yielding up to $O(n^2)$ inspection steps in a single profiling GC cycle.
+
+While the second cost can be optimized with finer indexing in future Go releases, the serialization dependency is fundamental. In production, the practical defense is cadence: because a leaked goroutine remains leaked indefinitely, polling `/debug/pprof/goroutineleak` periodically (e.g., every 4 hours, as suggested by the Go team) keeps amortized overhead near zero without sacrificing detection.
+
+### 5.2 Memory Overreach (Structural False Negatives)
+
+Because globals and always-running goroutines are roots, **any concurrency primitive transitively reachable from them will never trigger a leak report**—even if no code path will ever touch it again.
+
+A subtle industrial case highlighted in the [Golf paper](https://par.nsf.gov/servlets/purl/10585948) is a **runaway helper goroutine** sharing a parent struct: if a long-lived heartbeat goroutine holds `*Dispatcher` solely to increment `d.ticks` every second, it keeps `d.ch` reachable on the heap forever. Any goroutine permanently blocked on `d.ch` will be conservatively marked live. Scoping struct lifetimes narrowly—passing only the fields a background goroutine actually needs—directly improves leak observability.
+
+### 5.3 Unsupported Blocking & the `testing/synctest` Interaction Bug
+
+For soundness, `goroutineleak` only tracks Go's first-class concurrency primitives:
+
+- **Tracked**: channel send/receive (including `nil` channels), blocking `select` statements (no `default`, including empty `select{}`), and `sync.Mutex`, `sync.RWMutex`, `sync.WaitGroup`, and `sync.Cond`.
+- **Not tracked**: network or file I/O, direct syscalls, and custom user-space spinlocks or atomic wait loops not built on the primitives above.
+
+One fresh runtime caveat worth noting if you combine Go 1.27's new tools in tests: [golang/go#83065](https://github.com/golang/go/issues/83065) (filed November 2026, reproduced on `go1.27.3` and `go1.27.4`) reports that taking a `goroutineleak` profile inside a `testing/synctest` bubble containing a leaked goroutine can freeze virtual time and hang the test. The root cause is that `changegstatus` treats `_Gleaked` as running—incorrectly incrementing `bubble.running`—and the subsequent GC resets the status without decrementing the counter, so the bubble never becomes durably idle. Until that fix lands in a point release, avoid invoking `goroutineleak` profiling inside `synctest` bubbles.
+
+## 6. Operational Playbook
+
+1. **Layer your defenses instead of picking one tool.** Keep `goleak` and `testing/synctest` in unit tests for deterministic, fast feedback on known concurrency paths, and add low-frequency `goroutineleak` scraping (e.g., every 4 hours) to your continuous profiling fleet in production.
+2. **Design for reachability hygiene.** Avoid package-level global channels and avoid passing fat "god structs" to long-lived background goroutines; both mask leaks via memory overreach.
+3. **Treat every hit as high-signal.** Unlike raw `goroutine` profiles that require eyeballing growth curves, a non-empty `goroutineleak` profile almost always indicates a real, permanent partial deadlock—making it suitable for automated issue filing or low-noise engineering alerts.
+
+## References
+
+- [Goroutine Leak Profiles (Vlad Saioc, The Go Blog, 2026-09-02)](https://go.dev/blog/goroutine-leak-profiles)
+- [Go Turns 17 (Austin Clements, The Go Blog, 2026-11-10)](https://go.dev/blog/17years)
+- [Go 1.27 Release Announcement (The Go Blog, 2026-08-19)](https://go.dev/blog/go1.27)
+- [Dynamic Partial Deadlock Detection and Recovery via Garbage Collection (Saioc et al., ASPLOS 2025)](https://par.nsf.gov/servlets/purl/10585948)
+- [golang/go#74609: runtime/pprof, runtime: new goroutine leak profile](https://github.com/golang/go/issues/74609)
+- [golang/go#83065: runtime: goroutineleak profile freezes synctest bubbles that contain a leaked goroutine](https://github.com/golang/go/issues/83065)

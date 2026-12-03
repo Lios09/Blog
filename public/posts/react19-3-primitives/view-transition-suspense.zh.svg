@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 620" width="980" height="620" role="img" aria-labelledby="title desc">
+  <title id="title">React 19.3 ViewTransition 与 Suspense 协调管线</title>
+  <desc id="desc">架构图展示 React 19.3 如何区分紧急更新与 Transition 更新，附加 addTransitionType 语义标记，通过 update="auto" default="none" 协调 Suspense Fallback 的即时渲染与资源就绪后的 View Transition 动画揭示，并将图片与字体样式表纳入统一的 Suspense 资源屏障。</desc>
+  <defs>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#059669"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#d97706"/>
+    </marker>
+  </defs>
+
+  <rect width="980" height="620" fill="#f8fafc"/>
+
+  <g font-family="'Noto Sans CJK SC','Noto Sans SC','PingFang SC','Microsoft YaHei',Inter,system-ui,sans-serif">
+    <!-- Header -->
+    <text x="490" y="36" text-anchor="middle" font-size="20" font-weight="700" fill="#0f172a">React 19.3：&lt;ViewTransition&gt; 与 &lt;Suspense&gt; 协同提交与资源屏障</text>
+    <text x="490" y="58" text-anchor="middle" font-size="13" fill="#475569">紧急更新绕过动画即时提交；Transition 更新统筹 DOM 快照、CSS 类型作用域与多资源就绪同步</text>
+
+    <!-- Lane Split Top -->
+    <rect x="32" y="80" width="916" height="122" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+    <text x="52" y="104" font-size="13" font-weight="700" fill="#334155">1. 更新车道分流（React 19.3 独立 Transition 渲染解耦 #37290）</text>
+
+    <!-- Urgent Lane -->
+    <rect x="52" y="118" width="410" height="68" rx="8" fill="#fef2f2" stroke="#fca5a5" stroke-width="1.5"/>
+    <text x="70" y="142" font-size="13.5" font-weight="700" fill="#b91c1c">紧急更新（直接 setState / 键盘输入）</text>
+    <text x="70" y="163" font-size="12" fill="#334155">跳过 document.startViewTransition() → 同步直接提交 DOM</text>
+    <text x="70" y="178" font-size="11.5" fill="#64748b">保证交互零延迟，不被过渡动画阻塞</text>
+
+    <!-- Transition Lane -->
+    <rect x="490" y="118" width="438" height="68" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>
+    <text x="508" y="142" font-size="13.5" font-weight="700" fill="#1d4ed8">Transition 更新（startTransition / useDeferredValue / Suspense）</text>
+    <text x="508" y="163" font-size="12" fill="#334155">独立渲染互不纠缠；携带 addTransitionType('next') 语义标签</text>
+    <text x="508" y="178" font-size="11.5" fill="#64748b">自动按树变更分派：enter | exit | update | share</text>
+
+    <line x1="709" y1="202" x2="709" y2="232" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
+
+    <!-- Middle: Suspense + ViewTransition State Machine -->
+    <rect x="32" y="236" width="916" height="206" rx="12" fill="#ffffff" stroke="#2563eb" stroke-width="1.8"/>
+    <text x="52" y="262" font-size="13" font-weight="700" fill="#1d4ed8">2. Suspense 揭示协调（&lt;ViewTransition update="auto" default="none"&gt;）</text>
+
+    <!-- Stage A -->
+    <rect x="52" y="282" width="196" height="136" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+    <text x="150" y="306" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">A. 触发挂起（冷缓存）</text>
+    <text x="68" y="328" font-size="11.5" fill="#334155">• 子组件首次加载触发挂起</text>
+    <text x="68" y="346" font-size="11.5" fill="#334155">• default="none" 禁止</text>
+    <text x="76" y="362" font-size="11.5" fill="#334155">Fallback 淡入拖慢体感</text>
+    <rect x="68" y="376" width="164" height="28" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.2"/>
+    <text x="150" y="394" text-anchor="middle" font-size="11.5" font-weight="700" fill="#92400e">Fallback 零动画即时显示</text>
+
+    <line x1="250" y1="350" x2="288" y2="350" stroke="#d97706" stroke-width="2" marker-end="url(#arrow-amber)"/>
+
+    <!-- Stage B -->
+    <rect x="292" y="282" width="264" height="136" rx="10" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.8"/>
+    <text x="424" y="306" text-anchor="middle" font-size="13" font-weight="700" fill="#92400e">B. 统一资源加载屏障</text>
+    <text x="308" y="328" font-size="11.5" fill="#334155">包裹在 &lt;ViewTransition&gt; 内统一等待：</text>
+    <text x="308" y="348" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,'PingFang SC',monospace" fill="#0f172a">1. 数据 Promise  use(fetchData())</text>
+    <text x="308" y="366" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,'PingFang SC',monospace" fill="#0f172a">2. 图片解码加载  &lt;img src={...} /&gt;</text>
+    <text x="308" y="384" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,'PingFang SC',monospace" fill="#0f172a">3. 字体与样式表  &lt;style href={...}&gt;</text>
+    <text x="308" y="405" font-size="11" fill="#78350f">避免数据、图片、字体先后闪烁跳变</text>
+
+    <line x1="558" y1="350" x2="596" y2="350" stroke="#059669" stroke-width="2" marker-end="url(#arrow-emerald)"/>
+
+    <!-- Stage C -->
+    <rect x="600" y="282" width="328" height="136" rx="10" fill="#ecfdf5" stroke="#10b981" stroke-width="1.8"/>
+    <text x="764" y="306" text-anchor="middle" font-size="13" font-weight="700" fill="#065f46">C. 快照差分与动画揭示</text>
+    <text x="616" y="328" font-size="11.5" fill="#1e293b">1. 捕获旧快照（Fallback DOM）</text>
+    <text x="616" y="346" font-size="11.5" fill="#1e293b">2. 提交完整子树并挂载视图过渡类型：</text>
+    <text x="628" y="364" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="#047857">:active-view-transition-type(next)</text>
+    <text x="616" y="383" font-size="11.5" fill="#1e293b">3. 执行 update="auto" 过渡或 WAAPI 回调</text>
+    <text x="616" y="402" font-size="11" fill="#065f46">命中缓存未挂起时：直接瞬时展示，不做多余动画</text>
+
+    <!-- Bottom: Classification Matrix -->
+    <rect x="32" y="462" width="916" height="132" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+    <text x="52" y="486" font-size="13" font-weight="700" fill="#334155">3. 基于 Fiber 树变更的自动动画分派</text>
+
+    <rect x="52" y="502" width="206" height="74" rx="8" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.2"/>
+    <text x="66" y="523" font-size="12.5" font-weight="700" fill="#1d4ed8">enter（挂载）</text>
+    <text x="66" y="542" font-size="11.5" fill="#334155">&lt;ViewTransition&gt; 新增入树</text>
+    <text x="66" y="559" font-size="11" fill="#64748b">事件回调：onEnter(instance)</text>
+
+    <rect x="274" y="502" width="206" height="74" rx="8" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.2"/>
+    <text x="288" y="523" font-size="12.5" font-weight="700" fill="#b91c1c">exit（卸载）</text>
+    <text x="288" y="542" font-size="11.5" fill="#334155">&lt;ViewTransition&gt; 从树移除</text>
+    <text x="288" y="559" font-size="11" fill="#64748b">事件回调：onExit(instance)</text>
+
+    <rect x="496" y="502" width="206" height="74" rx="8" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.2"/>
+    <text x="510" y="523" font-size="12.5" font-weight="700" fill="#059669">update（变更）</text>
+    <text x="510" y="542" font-size="11.5" fill="#334155">子节点样式、尺寸或内容变化</text>
+    <text x="510" y="559" font-size="11" fill="#64748b">事件回调：onUpdate(instance)</text>
+
+    <rect x="718" y="502" width="210" height="74" rx="8" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.2"/>
+    <text x="732" y="523" font-size="12.5" font-weight="700" fill="#7c3aed">share（共享元素）</text>
+    <text x="732" y="542" font-size="11.5" fill="#334155">同名节点一处卸载、另一处挂载</text>
+    <text x="732" y="559" font-size="11" fill="#64748b">跨位置共享元素形变过渡</text>
+  </g>
+</svg>

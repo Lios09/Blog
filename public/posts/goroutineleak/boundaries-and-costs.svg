@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" width="960" height="560" role="img" aria-labelledby="title desc">
+  <title id="title">Cost and Detection Boundaries of Go 1.27 goroutineleak Profiler</title>
+  <desc id="desc">Top section illustrates the pathological daisy-chain where runnable G0 holds P1 blocking G1, which holds P2 blocking G2, up to Gn, serializing mark rounds and incurring O(n^2) inspection steps. Bottom-left illustrates memory overreach false negatives where a long-lived heartbeat goroutine or global keeps a struct and its channel reachable. Bottom-right summarizes supported concurrency primitives versus excluded blocking operations.</desc>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#52606d"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2f855a"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8a6d3b"/>
+    </marker>
+  </defs>
+
+  <rect width="960" height="560" fill="#f7f4ee"/>
+
+  <g font-family="'Noto Sans','Inter',system-ui,-apple-system,sans-serif">
+    <text x="480" y="36" text-anchor="middle" font-size="20" font-weight="700" fill="#1f2933">Performance Pathologies &amp; Detection Boundaries</text>
+    <text x="480" y="58" text-anchor="middle" font-size="13" fill="#5b6770">Soundness holds (near-zero false positives), while completeness has structural limits</text>
+
+    <!-- TOP: Daisy-Chain -->
+    <rect x="32" y="76" width="896" height="176" rx="12" fill="#ffffff" stroke="#8a6d3b" stroke-width="2"/>
+    <text x="54" y="104" font-size="15" font-weight="700" fill="#8a6d3b">1. Worst-Case Cost: The Daisy-Chain (Serialized Mark Rounds, O(n²) Inspection)</text>
+    <text x="54" y="124" font-size="12" fill="#5b6770">Proving liveness of Gᵢ requires marking Pᵢ first; each round inspects all remaining blocked goroutines</text>
+
+    <!-- Chain nodes -->
+    <rect x="54" y="144" width="96" height="52" rx="8" fill="#eefaf2" stroke="#2f855a" stroke-width="2"/>
+    <text x="102" y="167" text-anchor="middle" font-size="13" font-weight="700" fill="#2f855a">G₀</text>
+    <text x="102" y="184" text-anchor="middle" font-size="11" fill="#1f2933">runnable</text>
+
+    <line x1="152" y1="170" x2="188" y2="170" stroke="#52606d" stroke-width="2" marker-end="url(#arr)"/>
+    <text x="170" y="161" text-anchor="middle" font-size="10.5" fill="#5b6770">ref</text>
+
+    <rect x="192" y="148" width="76" height="44" rx="22" fill="#f0f6ff" stroke="#1f6feb" stroke-width="1.8"/>
+    <text x="230" y="175" text-anchor="middle" font-size="13" font-weight="700" fill="#1f6feb">P₁</text>
+
+    <line x1="270" y1="170" x2="314" y2="170" stroke="#2f855a" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arr-green)"/>
+    <text x="292" y="161" text-anchor="middle" font-size="10.5" fill="#2f855a">unblocks</text>
+
+    <rect x="318" y="144" width="96" height="52" rx="8" fill="#fffdf7" stroke="#8a6d3b" stroke-width="1.8"/>
+    <text x="366" y="167" text-anchor="middle" font-size="13" font-weight="700" fill="#8a6d3b">G₁</text>
+    <text x="366" y="184" text-anchor="middle" font-size="11" fill="#5b6770">round 1</text>
+
+    <line x1="416" y1="170" x2="452" y2="170" stroke="#52606d" stroke-width="2" marker-end="url(#arr)"/>
+    <text x="434" y="161" text-anchor="middle" font-size="10.5" fill="#5b6770">ref</text>
+
+    <rect x="456" y="148" width="76" height="44" rx="22" fill="#f0f6ff" stroke="#1f6feb" stroke-width="1.8"/>
+    <text x="494" y="175" text-anchor="middle" font-size="13" font-weight="700" fill="#1f6feb">P₂</text>
+
+    <line x1="534" y1="170" x2="578" y2="170" stroke="#2f855a" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arr-green)"/>
+    <text x="556" y="161" text-anchor="middle" font-size="10.5" fill="#2f855a">unblocks</text>
+
+    <rect x="582" y="144" width="96" height="52" rx="8" fill="#fffdf7" stroke="#8a6d3b" stroke-width="1.8"/>
+    <text x="630" y="167" text-anchor="middle" font-size="13" font-weight="700" fill="#8a6d3b">G₂</text>
+    <text x="630" y="184" text-anchor="middle" font-size="11" fill="#5b6770">round 2</text>
+
+    <text x="716" y="175" text-anchor="middle" font-size="18" font-weight="700" fill="#5b6770">· · ·</text>
+
+    <rect x="752" y="148" width="58" height="44" rx="22" fill="#f0f6ff" stroke="#1f6feb" stroke-width="1.8"/>
+    <text x="781" y="175" text-anchor="middle" font-size="13" font-weight="700" fill="#1f6feb">Pₙ</text>
+
+    <line x1="812" y1="170" x2="836" y2="170" stroke="#2f855a" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arr-green)"/>
+
+    <rect x="840" y="144" width="68" height="52" rx="8" fill="#fffdf7" stroke="#8a6d3b" stroke-width="1.8"/>
+    <text x="874" y="167" text-anchor="middle" font-size="13" font-weight="700" fill="#8a6d3b">Gₙ</text>
+    <text x="874" y="184" text-anchor="middle" font-size="11" fill="#5b6770">round n</text>
+
+    <text x="54" y="232" font-size="12" fill="#1f2933">Mitigation: GC remains concurrent with user code; sample periodically (e.g., every 4 hours) since leaks persist once formed.</text>
+
+    <!-- BOTTOM LEFT: Memory Overreach -->
+    <rect x="32" y="272" width="440" height="260" rx="12" fill="#ffffff" stroke="#c53030" stroke-width="2"/>
+    <text x="54" y="300" font-size="15" font-weight="700" fill="#c53030">2. False Negatives: Memory Overreach</text>
+    <text x="54" y="320" font-size="12" fill="#5b6770">Reachability over-approximates future communication</text>
+
+    <rect x="54" y="340" width="152" height="58" rx="8" fill="#eefaf2" stroke="#2f855a" stroke-width="1.8"/>
+    <text x="130" y="364" text-anchor="middle" font-size="12.5" font-weight="700" fill="#2f855a">Heartbeat G / Global</text>
+    <text x="130" y="383" text-anchor="middle" font-size="11" fill="#1f2933">always live; ticks++</text>
+
+    <line x1="208" y1="369" x2="256" y2="369" stroke="#52606d" stroke-width="2" marker-end="url(#arr)"/>
+
+    <rect x="260" y="340" width="190" height="58" rx="8" fill="#f0f6ff" stroke="#1f6feb" stroke-width="1.8"/>
+    <text x="355" y="364" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1f6feb">*Dispatcher (marked)</text>
+    <text x="355" y="383" text-anchor="middle" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="#1f2933">ticks · ch (never read)</text>
+
+    <line x1="355" y1="400" x2="355" y2="432" stroke="#8a6d3b" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arr-amber)"/>
+
+    <rect x="54" y="436" width="396" height="76" rx="8" fill="#fffdf7" stroke="#8a6d3b" stroke-width="1.5"/>
+    <text x="72" y="460" font-size="12.5" font-weight="700" fill="#8a6d3b">Blocked Sender G on dispatcher.ch =&gt; Missed!</text>
+    <text x="72" y="480" font-size="12" fill="#1f2933">Even though heartbeat never touches ch, holding *Dispatcher</text>
+    <text x="72" y="497" font-size="12" fill="#1f2933">keeps ch marked =&gt; GC conservatively classifies G as live.</text>
+
+    <!-- BOTTOM RIGHT: Scope -->
+    <rect x="492" y="272" width="436" height="260" rx="12" fill="#ffffff" stroke="#1f6feb" stroke-width="2"/>
+    <text x="514" y="300" font-size="15" font-weight="700" fill="#1f6feb">3. Coverage Scope &amp; Known Boundaries</text>
+
+    <rect x="514" y="318" width="392" height="92" rx="8" fill="#eefaf2" stroke="#2f855a" stroke-width="1.5"/>
+    <text x="530" y="340" font-size="13" font-weight="700" fill="#2f855a">Detected (First-Class Primitives)</text>
+    <text x="530" y="360" font-size="12" fill="#1f2933">• Channel send / recv (including nil channels)</text>
+    <text x="530" y="378" font-size="12" fill="#1f2933">• Blocking select (no default, including empty select{})</text>
+    <text x="530" y="396" font-size="12" fill="#1f2933">• sync.Mutex, sync.RWMutex, sync.WaitGroup, sync.Cond</text>
+
+    <rect x="514" y="422" width="392" height="92" rx="8" fill="#fdf2f2" stroke="#c53030" stroke-width="1.5"/>
+    <text x="530" y="444" font-size="13" font-weight="700" fill="#c53030">Not Detected / Runtime Caveats</text>
+    <text x="530" y="464" font-size="12" fill="#1f2933">• Network / file I/O, direct syscalls, custom spinlocks</text>
+    <text x="530" y="482" font-size="12" fill="#1f2933">• Only detects leaks after they occur (not predictive)</text>
+    <text x="530" y="500" font-size="12" fill="#1f2933">• Bug #83065 (1.27.3–.4): _Gleaked freezes synctest bubbles</text>
+  </g>
+</svg>

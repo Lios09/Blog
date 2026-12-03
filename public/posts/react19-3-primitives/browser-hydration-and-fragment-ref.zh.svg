@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 580" width="980" height="580" role="img" aria-labelledby="title desc">
+  <title id="title">React 19.3 use(browser()) SSR 边界短路与 FragmentInstance 虚拟组 DOM 模型</title>
+  <desc id="desc">左侧对比传统 useEffect 挂载标志位的双重渲染瀑布流与 React 19.3 use(browser()) 在服务端触发 Suspense 输出 Fallback、在客户端水合直接放行的单通道机制；右侧展示 FragmentInstance 如何在不引入包裹 div 的情况下对首层兄弟 DOM 节点执行事件、Observer、焦点与布局测量操作。</desc>
+  <defs>
+    <marker id="arr-dark" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-indigo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#4f46e5"/>
+    </marker>
+    <marker id="arr-emerald" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#059669"/>
+    </marker>
+  </defs>
+
+  <rect width="980" height="580" fill="#f8fafc"/>
+
+  <g font-family="'Noto Sans CJK SC','Noto Sans SC','PingFang SC','Microsoft YaHei',Inter,system-ui,sans-serif">
+    <text x="490" y="36" text-anchor="middle" font-size="20" font-weight="700" fill="#0f172a">use(browser()) SSR 边界短路与 FragmentInstance 群组 DOM 模型</text>
+    <text x="490" y="58" text-anchor="middle" font-size="13" fill="#475569">以原生 Suspense 挂起取代脆弱的挂载 Effect 补丁，并在零包裹节点前提下操作兄弟 DOM</text>
+
+    <!-- LEFT PANEL -->
+    <rect x="28" y="80" width="462" height="472" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+    <text x="259" y="108" text-anchor="middle" font-size="15.5" font-weight="700" fill="#0f172a">A. 环境边界短路：use(browser())</text>
+
+    <rect x="48" y="126" width="422" height="164" rx="10" fill="#fef2f2" stroke="#fca5a5" stroke-width="1.5"/>
+    <text x="64" y="150" font-size="13" font-weight="700" fill="#b91c1c">传统写法：useState(false) + useEffect</text>
+    <text x="64" y="172" font-size="11.5" fill="#334155">1. 服务端 SSR 输出占位 HTML（游离于 Suspense 之外）</text>
+    <text x="64" y="191" font-size="11.5" fill="#334155">2. 客户端先按占位态完成首次水合（冗余提交）</text>
+    <text x="64" y="210" font-size="11.5" fill="#334155">3. Passive Effect 触发 setMounted(true) → 二次重渲染</text>
+    <text x="64" y="229" font-size="11.5" fill="#334155">4. 若直接判断 typeof window，极易引发水合不一致</text>
+    <text x="64" y="253" font-size="11.5" font-weight="700" fill="#991b1b">后果：级联提交、无法融入 Suspense 与 ViewTransition</text>
+    <text x="64" y="273" font-size="11" fill="#7f1d1d">（且 Strict Mode 在 19.3 水合期也会双次调用 Effect #35961）</text>
+
+    <rect x="48" y="308" width="422" height="224" rx="10" fill="#ecfdf5" stroke="#10b981" stroke-width="1.8"/>
+    <text x="64" y="332" font-size="13" font-weight="700" fill="#065f46">React 19.3：可条件调用的 use(browser())</text>
+
+    <rect x="64" y="348" width="184" height="72" rx="8" fill="#ffffff" stroke="#059669" stroke-width="1.4"/>
+    <text x="156" y="369" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">服务端渲染（SSR）</text>
+    <text x="76" y="388" font-size="11" fill="#334155">use(browser()) 主动挂起</text>
+    <text x="76" y="405" font-size="11" fill="#047857">→ 输出最近 Suspense 回退</text>
+
+    <line x1="250" y1="384" x2="274" y2="384" stroke="#059669" stroke-width="2" marker-end="url(#arr-emerald)"/>
+
+    <rect x="278" y="348" width="176" height="72" rx="8" fill="#ffffff" stroke="#059669" stroke-width="1.4"/>
+    <text x="366" y="369" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">客户端水合（Hydration）</text>
+    <text x="290" y="388" font-size="11" fill="#334155">不挂起、直接通过</text>
+    <text x="290" y="405" font-size="11" fill="#047857">→ 一步渲染浏览器端 UI</text>
+
+    <rect x="64" y="436" width="390" height="80" rx="8" fill="#f0fdf4" stroke="#86efac" stroke-width="1.2"/>
+    <text x="78" y="457" font-size="11.5" font-weight="700" fill="#166534">遵循 use() 语义，支持在条件分支或早返回后调用：</text>
+    <text x="78" y="476" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="#0f172a">if (initialData === undefined) use(browser());</text>
+    <text x="78" y="497" font-size="11.5" fill="#334155">有初始数据时正常直出 HTML；缺失时平滑退回客户端接管。</text>
+
+    <!-- RIGHT PANEL -->
+    <rect x="510" y="80" width="442" height="472" rx="12" fill="#ffffff" stroke="#4f46e5" stroke-width="1.8"/>
+    <text x="731" y="108" text-anchor="middle" font-size="15.5" font-weight="700" fill="#3730a3">B. 零包裹 DOM 控制：FragmentInstance</text>
+
+    <rect x="532" y="126" width="398" height="104" rx="10" fill="#eef2ff" stroke="#818cf8" stroke-width="1.5"/>
+    <text x="550" y="150" font-size="12.5" font-weight="700" fill="#3730a3">React Fiber 树（无需额外包裹 &lt;div&gt;）</text>
+    <text x="550" y="172" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="#1e1b4b">&lt;Fragment ref={fragmentRef}&gt;</text>
+    <text x="570" y="191" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="#312e81">&lt;Card title="A" /&gt;   &lt;Card title="B" /&gt;</text>
+    <text x="550" y="210" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,'PingFang SC',monospace" fill="#1e1b4b">&lt;/Fragment&gt;  // 无需 Card 暴露 ref</text>
+
+    <line x1="731" y1="232" x2="731" y2="262" stroke="#4f46e5" stroke-width="2" marker-end="url(#arr-indigo)"/>
+
+    <rect x="532" y="266" width="398" height="84" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+    <text x="550" y="289" font-size="12" font-weight="700" fill="#334155">真实 DOM 结构（完整保留首层兄弟拓扑，不破坏 Grid / Flex）</text>
+    <rect x="550" y="302" width="112" height="34" rx="6" fill="#ffffff" stroke="#4f46e5" stroke-width="1.5"/>
+    <text x="606" y="323" text-anchor="middle" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="#1e293b">&lt;article&gt; #1</text>
+    <rect x="675" y="302" width="112" height="34" rx="6" fill="#ffffff" stroke="#4f46e5" stroke-width="1.5"/>
+    <text x="731" y="323" text-anchor="middle" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="#1e293b">&lt;article&gt; #2</text>
+    <rect x="800" y="302" width="112" height="34" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4 3"/>
+    <text x="856" y="323" text-anchor="middle" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,'PingFang SC',monospace" fill="#64748b">动态子节点 #N</text>
+
+    <rect x="532" y="368" width="398" height="164" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+    <text x="550" y="392" font-size="12.5" font-weight="700" fill="#0f172a">FragmentInstance 精简 DOM 操作接口</text>
+
+    <text x="550" y="416" font-size="11.5" font-weight="700" fill="#4f46e5">事件管理（作用于首层子节点）：</text>
+    <text x="550" y="432" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="#334155">addEventListener · removeEventListener · dispatchEvent</text>
+
+    <text x="550" y="454" font-size="11.5" font-weight="700" fill="#059669">观察器绑定（自动跟踪子节点动态增删）：</text>
+    <text x="550" y="470" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="#334155">observeUsing(observer) · unobserveUsing(observer)</text>
+
+    <text x="550" y="492" font-size="11.5" font-weight="700" fill="#d97706">焦点游走（深度优先）与几何测量（首层子节点）：</text>
+    <text x="550" y="508" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="#334155">focus · focusLast · blur · getClientRects · scrollIntoView</text>
+  </g>
+</svg>
