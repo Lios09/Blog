@@ -10,7 +10,6 @@ const nextConfig: NextConfig = {
   partialPrefetching: true,
   experimental: {
     inlineCss: true,
-    agentUpgrade: "latest",
   },
   // outputFileTracingIncludes: {
   //   "/*": ["./assets/fonts/*.ttf"],
@@ -47,12 +46,22 @@ const nextConfig: NextConfig = {
   async rewrites() {
     return [
       {
+        source: "/:path",
+        has: [
+          {
+            type: "host",
+            value: "blog.mizenix.com",
+          },
+        ],
+        destination: "/blog/:path",
+      },
+      {
         source: "/blog",
         destination: "/en/blog",
       },
       {
-        source: "/blog/:path*",
-        destination: "/en/blog/:path*",
+        source: "/blog/:path",
+        destination: "/en/blog/:path",
       },
     ];
   },
