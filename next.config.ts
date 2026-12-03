@@ -48,14 +48,16 @@ const nextConfig: NextConfig = {
       beforeFiles: [
         {
           source: "/",
-          has: [{ type: "host", value: "blog.mizenix.com" }],
+          has: [
+            {
+              type: "host",
+              value: "blog.mizenix.com",
+            },
+          ],
           destination: "/en/blog",
         },
-        {
-          source: "/:path*",
-          has: [{ type: "host", value: "blog.mizenix.com" }],
-          destination: "/en/blog/:path*",
-        },
+      ],
+      afterFiles: [
         {
           source: "/blog",
           destination: "/en/blog",
