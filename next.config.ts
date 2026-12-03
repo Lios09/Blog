@@ -8,7 +8,10 @@ const nextConfig: NextConfig = {
   reactCompiler: process.env.NODE_ENV === "production",
   cacheComponents: true,
   partialPrefetching: true,
-  experimental: { inlineCss: true },
+  experimental: {
+    inlineCss: true,
+    agentUpgrade: "latest",
+  },
   // outputFileTracingIncludes: {
   //   "/*": ["./assets/fonts/*.ttf"],
   // },
