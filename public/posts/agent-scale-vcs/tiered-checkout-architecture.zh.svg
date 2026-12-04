@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 540" width="980" height="540" role="img" aria-labelledby="title desc">
+  <title id="title">Scion 同构 RPC 三层内容寻址检出与故障域隔离架构</title>
+  <desc id="desc">架构图展示 Scion 从 scn 客户端、Agent 沙箱与免检出 CI 任务到节点级 scion-daemon、区域级内存 scion-cache 与 Spanner/Blobstore 支撑的权威 scion-server 的三层同构 RPC 缓存拓扑，每层命中率超过 99%，相比原 Git 镜像集群缩减 200 倍算力与内存占用。</desc>
+  <defs>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-emerald" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#059669"/>
+    </marker>
+  </defs>
+
+  <rect width="980" height="540" fill="#f8fafc"/>
+
+  <g font-family="'Noto Sans CJK SC','Noto Sans SC','PingFang SC','Microsoft YaHei',Inter,system-ui,sans-serif">
+    <text x="490" y="36" text-anchor="middle" font-size="20" font-weight="700" fill="#0f172a">Scion 同构 RPC 三层缓存检出与故障域隔离架构</text>
+    <text x="490" y="58" text-anchor="middle" font-size="13" fill="#475569">基于不可变对象的纯 want 递归拉取：每层缓存命中率 &gt;99%，基础设施资源较 Git 镜像缩小 200 倍</text>
+
+    <!-- Tier 0 -->
+    <rect x="32" y="88" width="186" height="270" rx="12" fill="#ffffff" stroke="#64748b" stroke-width="1.6"/>
+    <text x="125" y="114" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f172a">第 0 层：在线客户端</text>
+    <text x="125" y="133" text-anchor="middle" font-size="11" fill="#64748b">默认持续在线消费端</text>
+
+    <rect x="48" y="150" width="154" height="52" rx="8" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.2"/>
+    <text x="125" y="172" text-anchor="middle" font-size="12" font-weight="700" fill="#1e293b">scn CLI / 开发机</text>
+    <text x="125" y="190" text-anchor="middle" font-size="10.5" fill="#475569">稀疏 / 虚拟化工作区</text>
+
+    <rect x="48" y="216" width="154" height="52" rx="8" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.2"/>
+    <text x="125" y="238" text-anchor="middle" font-size="12" font-weight="700" fill="#1e293b">Agent 执行沙箱</text>
+    <text x="125" y="256" text-anchor="middle" font-size="10.5" fill="#475569">读时按需物化文件</text>
+
+    <rect x="48" y="282" width="154" height="56" rx="8" fill="#ecfdf5" stroke="#10b981" stroke-width="1.2"/>
+    <text x="125" y="304" text-anchor="middle" font-size="12" font-weight="700" fill="#065f46">CI / Bisect 任务</text>
+    <text x="125" y="322" text-anchor="middle" font-size="10.5" fill="#047857">纯 API 查询（免检出）</text>
+
+    <line x1="220" y1="223" x2="256" y2="223" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
+    <text x="238" y="212" text-anchor="middle" font-size="10" font-weight="700" fill="#2563eb">socket</text>
+
+    <!-- Tier 1 -->
+    <rect x="260" y="88" width="198" height="270" rx="12" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/>
+    <text x="359" y="114" text-anchor="middle" font-size="13.5" font-weight="700" fill="#1d4ed8">第 1 层：scion-daemon</text>
+    <text x="359" y="133" text-anchor="middle" font-size="11" fill="#475569">宿主机共享对象缓存</text>
+
+    <rect x="276" y="152" width="166" height="108" rx="8" fill="#ffffff" stroke="#93c5fd" stroke-width="1.3"/>
+    <text x="288" y="174" font-size="11.5" fill="#1e293b">• 从周期刷新快照冷启动</text>
+    <text x="288" y="196" font-size="11.5" fill="#1e293b">• 同宿主机所有任务共享</text>
+    <text x="296" y="213" font-size="11.5" fill="#1e293b">绝大多数公共对象</text>
+    <text x="288" y="236" font-size="11.5" fill="#1e293b">• 无需 git gc / 仓库维护</text>
+
+    <rect x="276" y="276" width="166" height="62" rx="8" fill="#dbeafe" stroke="#2563eb" stroke-width="1.2"/>
+    <text x="359" y="301" text-anchor="middle" font-size="13" font-weight="700" fill="#1e40af">&gt;99% 命中率</text>
+    <text x="359" y="322" text-anchor="middle" font-size="10.5" fill="#1e3a8a">可断点续传的树/Blob 拉取</text>
+
+    <line x1="460" y1="223" x2="496" y2="223" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
+    <text x="478" y="212" text-anchor="middle" font-size="10" font-weight="700" fill="#2563eb">未命中</text>
+
+    <!-- Tier 2 -->
+    <rect x="500" y="88" width="204" height="270" rx="12" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.8"/>
+    <text x="602" y="114" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">第 2 层：scion-cache</text>
+    <text x="602" y="133" text-anchor="middle" font-size="11" fill="#475569">区域级纯内存对象缓存</text>
+
+    <rect x="516" y="152" width="172" height="108" rx="8" fill="#ffffff" stroke="#5eead4" stroke-width="1.3"/>
+    <text x="528" y="174" font-size="11.5" fill="#1e293b">• 直接从内存流式下发</text>
+    <text x="536" y="190" font-size="11.5" fill="#1e293b">daemon 原生落盘格式</text>
+    <text x="528" y="212" font-size="11.5" fill="#1e293b">• 零增量压缩与图遍历计算</text>
+    <text x="528" y="234" font-size="11.5" fill="#1e293b">• 强制逐层穿透禁止越级</text>
+
+    <rect x="516" y="276" width="172" height="62" rx="8" fill="#ccfbf1" stroke="#0d9488" stroke-width="1.2"/>
+    <text x="602" y="301" text-anchor="middle" font-size="13" font-weight="700" fill="#115e59">&gt;99% 命中率</text>
+    <text x="602" y="322" text-anchor="middle" font-size="10.5" fill="#134e4a">隔离区域故障避免击穿上游</text>
+
+    <line x1="706" y1="223" x2="742" y2="223" stroke="#059669" stroke-width="2" marker-end="url(#arr-emerald)"/>
+    <text x="724" y="212" text-anchor="middle" font-size="10" font-weight="700" fill="#059669">未命中</text>
+
+    <!-- Tier 3 -->
+    <rect x="746" y="88" width="202" height="270" rx="12" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.8"/>
+    <text x="847" y="114" text-anchor="middle" font-size="13.5" font-weight="700" fill="#3730a3">第 3 层：scion-server</text>
+    <text x="847" y="133" text-anchor="middle" font-size="11" fill="#475569">无状态权威服务与计算层</text>
+
+    <rect x="762" y="152" width="170" height="84" rx="8" fill="#ffffff" stroke="#a5b4fc" stroke-width="1.3"/>
+    <text x="774" y="174" font-size="11.5" fill="#1e293b">• 服务端提交、合并、变基</text>
+    <text x="774" y="196" font-size="11.5" fill="#1e293b">• 实时计算派生数据回写</text>
+    <text x="774" y="218" font-size="11.5" fill="#1e293b">• 无单机全量仓库副本</text>
+
+    <rect x="762" y="250" width="170" height="88" rx="8" fill="#e0e7ff" stroke="#4f46e5" stroke-width="1.3"/>
+    <text x="847" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="#312e81">持久化存储底座</text>
+    <text x="847" y="296" text-anchor="middle" font-size="11.5" fill="#1e1b4b">Spanner（WAL / Ref / 派生）</text>
+    <text x="847" y="316" text-anchor="middle" font-size="11.5" fill="#1e1b4b">Cloud Blobstore（文件块）</text>
+
+    <!-- Bottom Strip -->
+    <rect x="32" y="382" width="916" height="130" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+    <text x="52" y="408" font-size="13" font-weight="700" fill="#0f172a">这套协议为何能突破 Git 镜像的扩展上限</text>
+
+    <rect x="52" y="422" width="280" height="74" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+    <text x="66" y="443" font-size="12" font-weight="700" fill="#1d4ed8">1. 三层响应完全一致的 RPC</text>
+    <text x="66" y="462" font-size="11.5" fill="#334155">客户端无需感知缓存拓扑，严格分层</text>
+    <text x="66" y="479" font-size="11.5" fill="#334155">确保区域缓存故障不会雪崩击穿上游。</text>
+
+    <rect x="350" y="422" width="280" height="74" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+    <text x="364" y="443" font-size="12" font-weight="700" fill="#0f766e">2. 纯 want 递归对象拉取</text>
+    <text x="364" y="462" font-size="11.5" fill="#334155">仅按需请求缺失的不可变树与 Blob，</text>
+    <text x="364" y="479" font-size="11.5" fill="#334155">天然支持稀疏与按需虚拟化检出。</text>
+
+    <rect x="648" y="422" width="280" height="74" rx="8" fill="#ecfdf5" stroke="#10b981" stroke-width="1.2"/>
+    <text x="662" y="443" font-size="12" font-weight="700" fill="#065f46">3. 实测生产收益</text>
+    <text x="662" y="462" font-size="11.5" fill="#1e293b">CPU/内存占用缩小 200 倍；检出耗时</text>
+    <text x="662" y="479" font-size="11.5" fill="#1e293b">分钟级降至秒级；释放 25% CI 算力。</text>
+  </g>
+</svg>

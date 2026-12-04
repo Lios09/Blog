@@ -1,0 +1,115 @@
+---
+title: "Source Control at Agent Scale: Why Git Breaks at 30,000 Daily Merges and How Scion & Mononoke Redesign VCS"
+description: "When AI coding agents push merge rates from 2,500 to over 30,000 changes per day and CI runs 25 million checkouts daily, Git's offline-first assumptions become the bottleneck. Analyzing Anthropic's Scion alongside Meta's Mononoke Bonsai model reveals the architecture of agent-scale version control: lock-free O(|Δ|) changesets, recursive derived data, uniform-RPC tiered caching, and post-merge conflict recovery."
+date: "2026-12-03"
+author: "Lios09"
+tags:
+  - ai-agents
+  - vcs
+  - distributed-systems
+  - git
+  - monorepo
+  - architecture
+category: "Development"
+published: true
+featured: false
+---
+
+## 1. When Code Generation Stops Being the Bottleneck
+
+In [Redesigning source control at Anthropic](https://www.anthropic.com/research/redesigning-source-control) (October 13, 2026), Anthropic reported a workload shift that breaks almost every assumption baked into human-scale developer tooling: in May 2026 their monorepo averaged ~2,500 merged changes per day; by September 2026, driven by autonomous Claude coding loops, that number crossed **30,000 merges per day**.
+
+The repository itself had grown to nearly **100 GB** of `main` branch history and over **25 GB** for a compressed working copy. Combined with roughly **25 million CI checkouts per day** (before counting developer machines, agent sandboxes, and research jobs), naive full fetches would exceed **600 PB of Git traffic per day**. Even with shallow clones, sparse checkouts, blob-storage seeds, and a peak fleet of **several hundred internal Git mirrors**, the architecture hit fundamental limits: seeds drifted rapidly behind `main`, history-dependent operations (`diff`, `blame`) strained partial clones, and mirrors ran out of disk and RAM.
+
+Git did not fail because it is poorly engineered; it failed because its core invariant—**every client is a self-contained, offline-capable server holding a complete object graph**—actively fights horizontal scalability when 99% of your clients are always-online agents and ephemeral CI containers.
+
+## 2. Inherent Data vs. Derived Data: The Scion & Mononoke Bonsai Pattern
+
+To escape Git's scaling wall, Anthropic built **Scion** (alongside an internal review tool, **Antique**) with a team of seven engineers in five months, explicitly drawing on prior art from Google's Piper and Meta's Sapling/Mononoke—specifically Mononoke's [Bonsai data model](https://github.com/facebook/sapling/blob/main/eden/mononoke/docs/2.1-bonsai-data-model.md).
+
+The single most important architectural split in both Scion and Mononoke is separating **Inherent Data** (the minimal, immutable source of truth on the write path) from **Derived Data** (read-optimized indexes computed recursively off the critical path):
+
+![Git Nested Trees vs. Scion and Mononoke Bonsai Inherent-Derived Data Architecture](/posts/agent-scale-vcs/bonsai-derived-data.svg)
+
+### 2.1 Lock-Free $O(|\Delta|)$ Changesets
+
+In Git, a commit points to a root tree object; modifying a single deeply nested file rewrites every ancestor tree object up to the root, and pushing contends on packfile ingestion and ref updates.
+
+In Scion (as in Mononoke's `BonsaiChangeset`), the unit of work is a **changeset**—an immutable entry in a write-ahead log containing:
+
+- Parent changeset IDs, author metadata, and commit message.
+- A **flat list of changed file paths** relative to the first parent (in Mononoke, explicit `TrackedFileChange` entries with `copy-from` metadata and Blake2b `ContentId` hashes; in Scion, content-addressed pointers to compressed file contents in cloud blob storage).
+
+Because creating a changeset requires **no packfiles, no cross-server locking, and no ref movement**, write cost scales strictly with the size of the change $O(|\Delta|)$ rather than repository size $O(|R|)$. Moving a branch pointer (discouraged except for `main` and release branches) is decoupled into a single-row compare-and-swap (CAS) in Spanner.
+
+### 2.2 Recursive Derived Data Off the Critical Path
+
+A flat changeset cannot answer _"who last edited line 42?"_ or _"what is the merge base of A and B?"_ by itself. Instead, both systems build a generic **derived data** plane where every index $D$ is defined recursively from a changeset's parents and its local delta:
+
+$$D(c) = f\big(D(\text{parents}(c)),\ \Delta(c)\big)$$
+
+In practice, this single mechanism powers:
+
+- **Commit-graph skip lists** for fast ancestry and merge-base queries.
+- **Directory manifests / trees** (`fsnodes`, `unodes`, skeleton manifests in Mononoke) for sparse and virtualized checkouts.
+- **Line-level blame, path history (`fastlog`), copy-detection, and path-search indexes**.
+
+Three engineering properties make this separation transformative:
+
+1. **Zero hash coupling**: Derived data is excluded from the changeset's content-addressed hash, so indexes can be regenerated or upgraded without rewriting history.
+2. **Eager vs. lazy materialization**: Hot indexes (e.g., commit graph) are computed eagerly, while expensive or rarely queried indexes are derived lazily on demand and cached back to Spanner.
+3. **Client opacity**: Because `scn` clients never inspect internal index layouts, server teams can introduce new derived indexes—such as copy detection or faster ancestry structures—without upgrading a single client.
+
+## 3. Uniform-RPC Tiered Caching and Want-Only Checkouts
+
+Metadata APIs alone eliminate local clones for many CI jobs (e.g., fetching a diff against merge-base or running automated bisect purely over RPC). But when build runners and agent sandboxes _do_ need files on disk, Git's `have`/`want` negotiation forces servers to walk object graphs and dynamically generate multi-gigabyte delta-compressed packfiles.
+
+Scion flips the fetch protocol into a **stateless, want-only recursive tree/blob pull**:
+
+```text
+1. Client resolves root TreeId for target changeset.
+2. Client checks local store for missing TreeIds -> requests only missing immutable trees.
+3. Repeat recursively for subdirectories in sparse/virtual scope.
+4. Request missing ContentIds (blobs) -> stream directly into local store.
+```
+
+Because every requested object is **immutable and content-addressed**, any cache tier can satisfy any request without cross-node coordination or delta recomputation. Scion enforces a strict three-tier topology where every tier speaks the **exact same RPC interface**:
+
+![Scion Tiered Content-Addressed Checkout Architecture](/posts/agent-scale-vcs/tiered-checkout-architecture.svg)
+
+| Tier                       | Scope                         | Mechanism & Failure Isolation                                                                                                                                                                                             |
+| :------------------------- | :---------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Tier 1: `scion-daemon`** | Per host / node               | Boots from a periodically refreshed snapshot; shares objects across all sandboxes/jobs on the host; zero repo maintenance.                                                                                                |
+| **Tier 2: `scion-cache`**  | Regional fleet                | Streams objects directly from RAM in the exact disk format consumed by `scion-daemon`—no delta compression or graph walking. Strictly enforced tiering prevents a regional cache outage from stampeding upstream servers. |
+| **Tier 3: `scion-server`** | Authoritative stateless fleet | Handles server-side commits, merges, rebases, diffs, and on-the-fly derived data; backed by Spanner and Cloud Blobstore with no materialized full copy anywhere.                                                          |
+
+With **>99% cache hit rates at every tier**, Anthropic reported:
+
+- **200× smaller** infrastructure footprint (CPU and memory) compared to their prior Git mirror fleet.
+- Checkout latency dropping by **two orders of magnitude** (minutes to seconds).
+- **25% CI CPU capacity** reclaimed fleet-wide simply by eliminating clone/checkout overhead.
+
+## 4. Rethinking Merge Queues and Human Review at 30,000 Merges/Day
+
+Scaling storage is only half the story. When hundreds or thousands of agent-authored changes land while a single test suite is still executing, **a traditional global-lock merge queue collapses mathematically**: serialization latency grows faster than tests can finish.
+
+Anthropic's response highlights three workflow shifts that apply far beyond Scion:
+
+1. **Post-merge & pre-deploy testing over global pre-merge locks**: Rather than serializing every commit behind a single repository lock, changes land server-side without a global merge queue, while automated post-merge and pre-deploy verification catches regressions—relying on coding agents to bisect, revert, or resolve conflicts faster than humans can triage them.
+2. **Intent-level review & semantic IAM**: Directory-level permissions protect sensitive subtrees inside the monorepo, and review tooling distinguishes comment-only edits from logic changes so human reviewers spend attention on architecture and intent rather than line-by-line syntax.
+3. **Always-on telemetry agents ("superfans")**: Dedicated Claude instances continuously watch component-specific logs and metrics (`scion-daemon`, `scion-cache`, `Antique` queue), surfacing subtle anomalies that static threshold alerts miss.
+
+## 5. Practical Takeaways for Teams Still on Git
+
+Anthropic is explicit that **Scion is not a general-purpose Git replacement**—migrating requires rebuilding code review, search, and CI around bespoke RPCs, which only pays off for giant monorepos or massive agent fleets. Yet the architectural lessons translate directly to Git-hosted teams preparing for higher agent concurrency:
+
+- **Stop cloning just to ask metadata questions**: Move CI diff, ancestry, and blame automation to forge/server APIs whenever possible instead of pulling full repositories into ephemeral runners.
+- **Embrace server-side rebase/merge for agent fleets**: Having agents push branches and fight a fast-moving `main` locally wastes tokens and compute; offload rebase and conflict reporting to a centralized merge service (a pattern already echoed by open-source agent-swarm experiments such as [HuggingFaceSwarms](https://huggingface.co/spaces/HuggingFaceSwarms/scaling-swarms)).
+- **Design for sparse, content-addressed locality**: Keep monorepo boundaries clean enough that sparse checkouts (`git sparse-checkout` / partial clones) only materialize the subtrees an agent actually edits, and pre-warm shared object caches per build host.
+
+## References
+
+- [Redesigning source control at Anthropic (Anthropic Engineering, 2026-10-13, updated 2026-10-15)](https://www.anthropic.com/research/redesigning-source-control)
+- [Meta Sapling / Mononoke Documentation: Bonsai Data Model (`2.1-bonsai-data-model.md`)](https://github.com/facebook/sapling/blob/main/eden/mononoke/docs/2.1-bonsai-data-model.md)
+- [Meta Sapling / Mononoke Documentation: Derived Data (`2.3-derived-data.md`)](https://github.com/facebook/sapling/blob/main/eden/mononoke/docs/2.3-derived-data.md)
+- [Scaling swarms to thousands of agents (HuggingFaceSwarms, 2026-11-25)](https://huggingface.co/spaces/HuggingFaceSwarms/scaling-swarms)

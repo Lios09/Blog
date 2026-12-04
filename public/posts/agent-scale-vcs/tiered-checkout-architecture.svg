@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 540" width="980" height="540" role="img" aria-labelledby="title desc">
+  <title id="title">Scion Tiered Content-Addressed Checkout Architecture</title>
+  <desc id="desc">Diagram showing Scion's uniform-RPC tiered cache hierarchy from scn clients and CI sandboxes to node-level scion-daemon, regional in-memory scion-cache, and authoritative scion-server backed by Spanner and Cloud Blobstore, achieving over 99% cache hit rates per tier and a 200x compute reduction compared to Git mirrors.</desc>
+  <defs>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-emerald" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#059669"/>
+    </marker>
+  </defs>
+
+  <rect width="980" height="540" fill="#f8fafc"/>
+
+  <g font-family="Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif">
+    <text x="490" y="36" text-anchor="middle" font-size="20" font-weight="700" fill="#0f172a">Scion's Uniform-RPC Tiered Checkout &amp; Failure-Domain Isolation</text>
+    <text x="490" y="58" text-anchor="middle" font-size="13" fill="#475569">Pure want-only tree/blob fetches over immutable objects: &gt;99% hit rate per tier, 200× smaller footprint than Git mirrors</text>
+
+    <!-- Tier 1: Clients -->
+    <rect x="32" y="88" width="186" height="270" rx="12" fill="#ffffff" stroke="#64748b" stroke-width="1.6"/>
+    <text x="125" y="114" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f172a">Tier 0: Clients</text>
+    <text x="125" y="133" text-anchor="middle" font-size="11" fill="#64748b">Always-online consumers</text>
+
+    <rect x="48" y="150" width="154" height="52" rx="8" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.2"/>
+    <text x="125" y="172" text-anchor="middle" font-size="12" font-weight="700" fill="#1e293b">scn CLI / Dev Box</text>
+    <text x="125" y="190" text-anchor="middle" font-size="10.5" fill="#475569">Sparse / Virtualized FS</text>
+
+    <rect x="48" y="216" width="154" height="52" rx="8" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.2"/>
+    <text x="125" y="238" text-anchor="middle" font-size="12" font-weight="700" fill="#1e293b">Agent Sandboxes</text>
+    <text x="125" y="256" text-anchor="middle" font-size="10.5" fill="#475569">Materialize on read</text>
+
+    <rect x="48" y="282" width="154" height="56" rx="8" fill="#ecfdf5" stroke="#10b981" stroke-width="1.2"/>
+    <text x="125" y="304" text-anchor="middle" font-size="12" font-weight="700" fill="#065f46">CI / Bisect Jobs</text>
+    <text x="125" y="322" text-anchor="middle" font-size="10.5" fill="#047857">API-only (no checkout)</text>
+
+    <!-- Arrow 0->1 -->
+    <line x1="220" y1="223" x2="256" y2="223" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
+    <text x="238" y="212" text-anchor="middle" font-size="10" font-weight="700" fill="#2563eb">socket</text>
+
+    <!-- Tier 1: scion-daemon -->
+    <rect x="260" y="88" width="198" height="270" rx="12" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/>
+    <text x="359" y="114" text-anchor="middle" font-size="13.5" font-weight="700" fill="#1d4ed8">Tier 1: scion-daemon</text>
+    <text x="359" y="133" text-anchor="middle" font-size="11" fill="#475569">Node-shared object store</text>
+
+    <rect x="276" y="152" width="166" height="108" rx="8" fill="#ffffff" stroke="#93c5fd" stroke-width="1.3"/>
+    <text x="288" y="174" font-size="11.5" fill="#1e293b">• Boots from periodic</text>
+    <text x="296" y="190" font-size="11.5" fill="#1e293b">refreshed snapshot</text>
+    <text x="288" y="210" font-size="11.5" fill="#1e293b">• Shared across all jobs</text>
+    <text x="296" y="226" font-size="11.5" fill="#1e293b">on the same host</text>
+    <text x="288" y="246" font-size="11.5" fill="#1e293b">• Zero repo maintenance</text>
+
+    <rect x="276" y="276" width="166" height="62" rx="8" fill="#dbeafe" stroke="#2563eb" stroke-width="1.2"/>
+    <text x="359" y="301" text-anchor="middle" font-size="13" font-weight="700" fill="#1e40af">&gt;99% Hit Rate</text>
+    <text x="359" y="322" text-anchor="middle" font-size="10.5" fill="#1e3a8a">Resumable tree/blob RPC</text>
+
+    <!-- Arrow 1->2 -->
+    <line x1="460" y1="223" x2="496" y2="223" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
+    <text x="478" y="212" text-anchor="middle" font-size="10" font-weight="700" fill="#2563eb">miss</text>
+
+    <!-- Tier 2: scion-cache -->
+    <rect x="500" y="88" width="204" height="270" rx="12" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.8"/>
+    <text x="602" y="114" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Tier 2: scion-cache</text>
+    <text x="602" y="133" text-anchor="middle" font-size="11" fill="#475569">Regional in-memory tier</text>
+
+    <rect x="516" y="152" width="172" height="108" rx="8" fill="#ffffff" stroke="#5eead4" stroke-width="1.3"/>
+    <text x="528" y="174" font-size="11.5" fill="#1e293b">• Streams raw disk-format</text>
+    <text x="536" y="190" font-size="11.5" fill="#1e293b">objects from RAM</text>
+    <text x="528" y="210" font-size="11.5" fill="#1e293b">• No delta compression or</text>
+    <text x="536" y="226" font-size="11.5" fill="#1e293b">missing-object graph walk</text>
+    <text x="528" y="246" font-size="11.5" fill="#1e293b">• Strictly enforced tiering</text>
+
+    <rect x="516" y="276" width="172" height="62" rx="8" fill="#ccfbf1" stroke="#0d9488" stroke-width="1.2"/>
+    <text x="602" y="301" text-anchor="middle" font-size="13" font-weight="700" fill="#115e59">&gt;99% Hit Rate</text>
+    <text x="602" y="322" text-anchor="middle" font-size="10.5" fill="#134e4a">Isolates upstream failures</text>
+
+    <!-- Arrow 2->3 -->
+    <line x1="706" y1="223" x2="742" y2="223" stroke="#059669" stroke-width="2" marker-end="url(#arr-emerald)"/>
+    <text x="724" y="212" text-anchor="middle" font-size="10" font-weight="700" fill="#059669">miss</text>
+
+    <!-- Tier 3: scion-server -->
+    <rect x="746" y="88" width="202" height="270" rx="12" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.8"/>
+    <text x="847" y="114" text-anchor="middle" font-size="13.5" font-weight="700" fill="#3730a3">Tier 3: scion-server</text>
+    <text x="847" y="133" text-anchor="middle" font-size="11" fill="#475569">Stateless authority + compute</text>
+
+    <rect x="762" y="152" width="170" height="84" rx="8" fill="#ffffff" stroke="#a5b4fc" stroke-width="1.3"/>
+    <text x="774" y="174" font-size="11.5" fill="#1e293b">• Server-side commit,</text>
+    <text x="782" y="190" font-size="11.5" fill="#1e293b">merge, rebase &amp; diff</text>
+    <text x="774" y="210" font-size="11.5" fill="#1e293b">• Computes derived data</text>
+    <text x="782" y="226" font-size="11.5" fill="#1e293b">on the fly</text>
+
+    <rect x="762" y="250" width="170" height="88" rx="8" fill="#e0e7ff" stroke="#4f46e5" stroke-width="1.3"/>
+    <text x="847" y="274" text-anchor="middle" font-size="12" font-weight="700" fill="#312e81">Backing Storage</text>
+    <text x="847" y="296" text-anchor="middle" font-size="11.5" fill="#1e1b4b">Spanner (WAL, refs, derived)</text>
+    <text x="847" y="316" text-anchor="middle" font-size="11.5" fill="#1e1b4b">Cloud Blobstore (blobs)</text>
+
+    <!-- Bottom Protocol & Impact Strip -->
+    <rect x="32" y="382" width="916" height="130" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+    <text x="52" y="408" font-size="13" font-weight="700" fill="#0f172a">Why This Protocol Scales Where Git Mirrors Break</text>
+
+    <rect x="52" y="422" width="280" height="74" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+    <text x="66" y="443" font-size="12" font-weight="700" fill="#1d4ed8">1. Identical RPC Across All Tiers</text>
+    <text x="66" y="462" font-size="11.5" fill="#334155">Client is topology-agnostic; strict</text>
+    <text x="66" y="479" font-size="11.5" fill="#334155">tiering prevents regional stampedes.</text>
+
+    <rect x="350" y="422" width="280" height="74" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+    <text x="364" y="443" font-size="12" font-weight="700" fill="#0f766e">2. Want-Only Recursive Fetch</text>
+    <text x="364" y="462" font-size="11.5" fill="#334155">Checks local store for missing trees</text>
+    <text x="364" y="479" font-size="11.5" fill="#334155">then blobs; sparse checkout is free.</text>
+
+    <rect x="648" y="422" width="280" height="74" rx="8" fill="#ecfdf5" stroke="#10b981" stroke-width="1.2"/>
+    <text x="662" y="443" font-size="12" font-weight="700" fill="#065f46">3. Measured Production Wins</text>
+    <text x="662" y="462" font-size="11.5" fill="#1e293b">200× less CPU/RAM than Git mirrors;</text>
+    <text x="662" y="479" font-size="11.5" fill="#1e293b">minutes → seconds; +25% CI CPU freed.</text>
+  </g>
+</svg>

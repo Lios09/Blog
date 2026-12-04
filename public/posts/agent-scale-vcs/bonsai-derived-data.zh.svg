@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 610" width="980" height="610" role="img" aria-labelledby="title desc">
+  <title id="title">Git 嵌套树模型 vs. Scion 与 Mononoke Bonsai 固有/派生数据分层架构</title>
+  <desc id="desc">左侧展示传统 Git 嵌套 Tree 对象、Packfile 增量协商与全局 Ref 锁在 Anthropic 超大单仓下的瓶颈；右侧展示 Scion 与 Mononoke Bonsai 将无锁 O(delta) 扁平 Changeset 写入路径与递归派生数据层（Commit Graph 跳表、目录树、Blame、路径历史与搜索索引）彻底解耦的架构。</desc>
+  <defs>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#0d9488"/>
+    </marker>
+    <marker id="arr-indigo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L10,5 L0,9 z" fill="#4f46e5"/>
+    </marker>
+  </defs>
+
+  <rect width="980" height="610" fill="#f8fafc"/>
+
+  <g font-family="'Noto Sans CJK SC','Noto Sans SC','PingFang SC','Microsoft YaHei',Inter,system-ui,sans-serif">
+    <text x="490" y="36" text-anchor="middle" font-size="20" font-weight="700" fill="#0f172a">固有数据与派生数据分离：Git vs. Scion / Mononoke Bonsai</text>
+    <text x="490" y="58" text-anchor="middle" font-size="13" fill="#475569">将写入临界区压缩至 O(|Δ|)，把图谱、Blame 与目录树索引移出写路径异步递归派生</text>
+
+    <!-- LEFT PANEL -->
+    <rect x="28" y="80" width="356" height="500" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.6"/>
+    <text x="206" y="108" text-anchor="middle" font-size="15" font-weight="700" fill="#991b1b">传统 Git 对象与镜像模型</text>
+    <text x="206" y="127" text-anchor="middle" font-size="11.5" fill="#64748b">面向人类离线全量副本设计</text>
+
+    <rect x="48" y="146" width="316" height="96" rx="8" fill="#fef2f2" stroke="#fca5a5" stroke-width="1.4"/>
+    <text x="64" y="169" font-size="12.5" font-weight="700" fill="#991b1b">Commit → 递归嵌套 Tree</text>
+    <text x="64" y="190" font-size="11.5" fill="#334155">• 每次提交指向完整根 Tree 对象</text>
+    <text x="64" y="208" font-size="11.5" fill="#334155">• 修改单个叶子文件需重写整条父目录树链</text>
+    <text x="64" y="226" font-size="11.5" fill="#334155">• 重命名与拷贝依赖读时启发式推断</text>
+
+    <line x1="206" y1="244" x2="206" y2="274" stroke="#475569" stroke-width="1.8" marker-end="url(#arr-slate)"/>
+
+    <rect x="48" y="278" width="316" height="106" rx="8" fill="#fff7ed" stroke="#fdba74" stroke-width="1.4"/>
+    <text x="64" y="301" font-size="12.5" font-weight="700" fill="#9a3412">Packfile 协商 + 全局 Ref 协调</text>
+    <text x="64" y="322" font-size="11.5" fill="#334155">• 有状态的 have/want 增量协商</text>
+    <text x="64" y="340" font-size="11.5" fill="#334155">• 服务端动态打包数 GB Packfile 消耗巨量 CPU</text>
+    <text x="64" y="358" font-size="11.5" fill="#334155">• 各镜像需周期性 git gc / repack 维护</text>
+    <text x="64" y="375" font-size="11.5" fill="#334155">• 热点主干 Ref 更新串行化高并发推送</text>
+
+    <line x1="206" y1="386" x2="206" y2="416" stroke="#475569" stroke-width="1.8" marker-end="url(#arr-slate)"/>
+
+    <rect x="48" y="420" width="316" height="138" rx="8" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.4"/>
+    <text x="64" y="444" font-size="12.5" font-weight="700" fill="#0f172a">Anthropic 单仓瓶颈数据（2026）</text>
+    <text x="64" y="468" font-size="12" fill="#334155">• 主干历史近 100 GB；压缩工作区超 25 GB</text>
+    <text x="64" y="489" font-size="12" fill="#334155">• 日均合入：2,500（5月）→ 30,000+（9月）</text>
+    <text x="64" y="510" font-size="12" fill="#334155">• CI 日均检出约 2,500 万次（朴素流量超 600 PB）</text>
+    <text x="64" y="531" font-size="12" font-weight="700" fill="#b91c1c">• 峰值维护数百台 Git 镜像仍触及磁盘/内存上限</text>
+
+    <!-- RIGHT PANEL -->
+    <rect x="404" y="80" width="548" height="500" rx="12" fill="#ffffff" stroke="#0d9488" stroke-width="2"/>
+    <text x="678" y="108" text-anchor="middle" font-size="15" font-weight="700" fill="#0f766e">Scion 与 Mononoke Bonsai 分层架构</text>
+    <text x="678" y="127" text-anchor="middle" font-size="11.5" fill="#64748b">客户端默认在线、无锁 O(|Δ|) 写入、不可变内容寻址存储</text>
+
+    <rect x="426" y="146" width="504" height="148" rx="10" fill="#f0fdfa" stroke="#14b8a6" stroke-width="1.8"/>
+    <text x="444" y="170" font-size="13" font-weight="700" fill="#0f766e">1. 固有数据层（写入临界区 —— 无锁、O(|Δ|)）</text>
+
+    <rect x="444" y="184" width="256" height="94" rx="8" fill="#ffffff" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="458" y="205" font-size="12" font-weight="700" fill="#0f172a">Changeset（WAL 日志项 / Bonsai）</text>
+    <text x="458" y="224" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="#334155">parents: [ParentId...]</text>
+    <text x="458" y="241" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="#334155">author, timestamp, message</text>
+    <text x="458" y="258" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="#0f766e">flat_changes: path → ContentId</text>
+    <text x="458" y="272" font-size="10.5" fill="#64748b">仅存相对首父节点变更；无 Packfile</text>
+
+    <line x1="702" y1="231" x2="736" y2="231" stroke="#0d9488" stroke-width="1.8" marker-end="url(#arr-teal)"/>
+
+    <rect x="740" y="184" width="174" height="94" rx="8" fill="#ffffff" stroke="#0d9488" stroke-width="1.4"/>
+    <text x="827" y="205" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">内容寻址不可变对象</text>
+    <text x="827" y="224" text-anchor="middle" font-size="11.5" fill="#334155">压缩文件 Blob</text>
+    <text x="827" y="242" text-anchor="middle" font-size="11" fill="#64748b">直存云端 Blobstore</text>
+    <text x="827" y="264" text-anchor="middle" font-size="10.5" font-family="ui-monospace,SFMono-Regular,Menlo,'PingFang SC',monospace" fill="#0f766e">Ref = Spanner 单行 CAS</text>
+
+    <line x1="678" y1="296" x2="678" y2="330" stroke="#4f46e5" stroke-width="2" marker-end="url(#arr-indigo)"/>
+    <text x="790" y="317" font-size="11" font-weight="700" fill="#4f46e5">按需延迟或后台异步递归派生</text>
+
+    <rect x="426" y="334" width="504" height="224" rx="10" fill="#eef2ff" stroke="#6366f1" stroke-width="1.8"/>
+    <text x="444" y="358" font-size="13" font-weight="700" fill="#3730a3">2. 派生数据层：D(c) = f( D(parents(c)), Δ(c) )</text>
+    <text x="444" y="377" font-size="11.5" fill="#475569">不计入提交哈希 → 可随时重建、新增索引无需升级客户端</text>
+
+    <rect x="444" y="392" width="224" height="66" rx="8" fill="#ffffff" stroke="#818cf8" stroke-width="1.4"/>
+    <text x="458" y="413" font-size="12" font-weight="700" fill="#3730a3">Commit Graph 跳表索引</text>
+    <text x="458" y="431" font-size="11" fill="#334155">快速祖先查询与 Merge-Base 计算</text>
+    <text x="458" y="446" font-size="10.5" fill="#64748b">支撑免本地仓库的自动化 Bisect</text>
+
+    <rect x="688" y="392" width="224" height="66" rx="8" fill="#ffffff" stroke="#818cf8" stroke-width="1.4"/>
+    <text x="702" y="413" font-size="12" font-weight="700" fill="#3730a3">目录清单 / 虚拟树索引</text>
+    <text x="702" y="431" font-size="11" fill="#334155">fsnodes / unodes / 骨架树</text>
+    <text x="702" y="446" font-size="10.5" fill="#64748b">原生支撑稀疏与按需虚拟化检出</text>
+
+    <rect x="444" y="472" width="224" height="66" rx="8" fill="#ffffff" stroke="#818cf8" stroke-width="1.4"/>
+    <text x="458" y="493" font-size="12" font-weight="700" fill="#3730a3">行级 Blame 与路径历史</text>
+    <text x="458" y="511" font-size="11" fill="#334155">服务端直接响应 fastlog / blame</text>
+    <text x="458" y="526" font-size="10.5" fill="#64748b">CI 与工具零克隆直接通过 API 查询</text>
+
+    <rect x="688" y="472" width="224" height="66" rx="8" fill="#ffffff" stroke="#818cf8" stroke-width="1.4"/>
+    <text x="702" y="493" font-size="12" font-weight="700" fill="#3730a3">可扩展拷贝检测与路径搜索</text>
+    <text x="702" y="511" font-size="11" fill="#334155">拷贝追踪、路径搜索、VCS 双向映射</text>
+    <text x="702" y="526" font-size="10.5" fill="#64748b">结果回写 Spanner，对 scn 客户端透明</text>
+  </g>
+</svg>
